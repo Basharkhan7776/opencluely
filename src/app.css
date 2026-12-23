@@ -1,0 +1,288 @@
+@import "@fontsource/inter/latin-400.css";
+@import "@fontsource/inter/latin-500.css";
+@import "@fontsource/inter/latin-600.css";
+@import "@fontsource/inter/latin-700.css";
+@import "tailwindcss";
+@import "katex/dist/katex.min.css";
+
+@custom-variant dark (&:is(.dark *));
+
+@font-face {
+  font-family: "OpenCluelySystemInter";
+  src: local("Inter");
+}
+
+@theme inline {
+  --font-sans: "OpenCluelySystemInter", "Inter", system-ui, -apple-system, sans-serif;
+  --font-heading: "OpenCluelySystemInter", "Inter", system-ui, -apple-system, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-x-blue: var(--x-blue);
+  --color-x-blue-soft: var(--x-blue-soft);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-border-subtle: var(--border-subtle);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-success: var(--success);
+  --color-success-foreground: var(--success-foreground);
+  --color-warning: var(--warning);
+  --color-warning-foreground: var(--warning-foreground);
+  --color-info: var(--info);
+  --color-info-foreground: var(--info-foreground);
+
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --radius-2xl: calc(var(--radius) + 8px);
+
+  --animate-toast-success-odd: toast-success-odd 0.32s cubic-bezier(0.5, 1, 0.89, 1);
+  --animate-toast-success-even: toast-success-even 0.32s cubic-bezier(0.5, 1, 0.89, 1);
+  --animate-toast-error-odd: toast-error-odd 0.28s cubic-bezier(0.5, 1, 0.89, 1);
+  --animate-toast-error-even: toast-error-even 0.28s cubic-bezier(0.5, 1, 0.89, 1);
+
+  @keyframes toast-success-odd {
+    0% { scale: 1; }
+    30% { scale: 1.025; }
+    60% { scale: 0.99; }
+    100% { scale: 1; }
+  }
+  @keyframes toast-success-even {
+    0% { scale: 1; }
+    30% { scale: 1.025; }
+    60% { scale: 0.99; }
+    100% { scale: 1; }
+  }
+  @keyframes toast-error-odd {
+    0% { translate: 0 0; }
+    25% { translate: -3px 0; }
+    50% { translate: 3px 0; }
+    75% { translate: -3px 0; }
+    100% { translate: 0 0; }
+  }
+  @keyframes toast-error-even {
+    0% { translate: 0 0; }
+    25% { translate: -3px 0; }
+    50% { translate: 3px 0; }
+    75% { translate: -3px 0; }
+    100% { translate: 0 0; }
+  }
+}
+
+/* Strictly dark X "Lights Out" palette */
+:root,
+.dark {
+  color-scheme: dark;
+  --background: #000000;
+  --hud-glass-bg: rgba(0, 0, 0, 0.88);
+  --hud-opaque-bg: #000000;
+  --foreground: #e7e9ea;
+  --card: #16181c;
+  --card-foreground: #e7e9ea;
+  --popover: #000000;
+  --popover-foreground: #e7e9ea;
+  --primary: #eff3f4;
+  --primary-foreground: #0f1419;
+  --secondary: #16181c;
+  --secondary-foreground: #e7e9ea;
+  --muted: #16181c;
+  --muted-foreground: #71767b;
+  --accent: #1d1f23;
+  --accent-foreground: #e7e9ea;
+  --x-blue: #1d9bf0;
+  --x-blue-soft: rgba(29, 155, 240, 0.14);
+  --destructive: #f4212e;
+  --destructive-foreground: #ff6b74;
+  --border: #2f3336;
+  --border-subtle: #202327;
+  --input: #2f3336;
+  --ring: #1d9bf0;
+  --success: #00ba7c;
+  --success-foreground: #2ce0a1;
+  --warning: #ffd400;
+  --warning-foreground: #ffe252;
+  --info: #1d9bf0;
+  --info-foreground: #58b8f8;
+  --radius: 0.625rem;
+}
+
+@layer base {
+  html,
+  body,
+  #app {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    color: var(--foreground);
+    font-family: var(--font-sans);
+    user-select: none;
+    cursor: default;
+  }
+
+  * {
+    border-color: var(--border);
+  }
+}
+
+.hud-surface {
+  background: var(--hud-glass-bg);
+  backdrop-filter: blur(24px) saturate(135%);
+  -webkit-backdrop-filter: blur(24px) saturate(135%);
+  border: 1px solid var(--border);
+  box-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.03),
+    0 20px 56px rgba(0, 0, 0, 0.85);
+}
+
+.hud-surface.opaque-mode {
+  background: var(--hud-opaque-bg);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.hud-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: #2f3336 transparent;
+}
+
+.hud-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.hud-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.hud-scroll::-webkit-scrollbar-thumb {
+  background: #2f3336;
+  border-radius: 9999px;
+}
+
+.hud-scroll::-webkit-scrollbar-thumb:hover {
+  background: #536471;
+}
+
+.prose-hud {
+  color: #e7e9ea;
+  line-height: 1.7;
+  font-size: 13.5px;
+}
+
+.prose-hud p {
+  margin-block: 0.75rem;
+}
+
+.prose-hud p:first-child {
+  margin-top: 0;
+}
+
+.prose-hud p:last-child {
+  margin-bottom: 0;
+}
+
+.prose-hud h1,
+.prose-hud h2,
+.prose-hud h3,
+.prose-hud h4 {
+  color: #ffffff;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  margin-top: 1.25rem;
+  margin-bottom: 0.5rem;
+}
+
+.prose-hud ul,
+.prose-hud ol {
+  margin-block: 0.75rem;
+  padding-left: 1.35rem;
+}
+
+.prose-hud ul {
+  list-style-type: disc;
+}
+
+.prose-hud ol {
+  list-style-type: decimal;
+}
+
+.prose-hud li {
+  margin-block: 0.35rem;
+}
+
+.prose-hud code:not(pre code) {
+  background: #16181c;
+  border: 1px solid #2f3336;
+  border-radius: 0.375rem;
+  padding: 0.1rem 0.35rem;
+  font-size: 12px;
+  color: #e7e9ea;
+  font-family: var(--font-mono);
+}
+
+.prose-hud blockquote {
+  border-left: 3px solid #1d9bf0;
+  padding: 0.5rem 0.9rem;
+  margin-block: 0.9rem;
+  background: #0a0a0a;
+  color: #b4b9bd;
+  border-radius: 0 0.5rem 0.5rem 0;
+}
+
+.prose-hud hr {
+  border-color: #202327;
+  margin-block: 1.15rem;
+}
+
+.prose-hud table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-block: 0.9rem;
+  border: 1px solid #2f3336;
+}
+
+.prose-hud th,
+.prose-hud td {
+  border: 1px solid #2f3336;
+  padding: 0.5rem 0.75rem;
+  text-align: left;
+}
+
+.prose-hud th {
+  background: #16181c;
+  color: #ffffff;
+  font-weight: 600;
+}
+
+@keyframes hud-pulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.5;
+    transform: scale(0.92);
+  }
+}
+
+.led-pulse {
+  animation: hud-pulse 1.8s ease-in-out infinite;
+}

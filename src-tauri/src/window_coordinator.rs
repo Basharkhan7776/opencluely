@@ -1,0 +1,858 @@
+use crate::config::settings::AppSettings;
+use crate::platform;
+use crate::platform::traits::{StealthConfig, StealthStatus};
+use serde::Serialize;
+use std::sync::Mutex;
+#[cfg(target_os = "windows")]
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(target_os = "windows")]
+use std::time::Duration;
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
+use tracing::warn;
+
+#[cfg(target_os = "windows")]
+use crate::platform::windows::stealth::{
+    WindowsStealth, any_mouse_button_down, begin_window_drag_windows, cursor_inside_window_raw,
+    cursor_position_raw, focus_window_synced, foreground_hwnd_raw, hide_window_instant,
+    is_window_visible_raw, set_runtime_focus_unlock, set_window_focusable_style,
+    set_window_rect_no_activate, show_window_focused_synced, show_window_no_activate,
+};
+
+pub const ALL_OVERLAY_LABELS: [&str; 6] = [
+    "pill",
+    "answer",
+    "snipper",
+    "settings",
+    "onboarding",
+    "toast",
+];
+pub const PILL_WIDTH_LOGICAL: i32 = 680;
+pub const PILL_HEIGHT_COLLAPSED: i32 = 56;
+pub const PILL_HEIGHT_POPOVER: i32 = 316;
+pub const TOAST_WIDTH_LOGICAL: i32 = 420;
+pub const TOAST_HEIGHT_LOGICAL: i32 = 240;
+pub const TOP_MARGIN_LOGICAL: i32 = 14;
+pub const TOAST_MARGIN_LOGICAL: i32 = 18;
+
+#[cfg(target_os = "windows")]
+static POPOVER_WATCH_GEN: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HudVisibilitySnapshot {
+    pub hud_visible: bool,
+    pub answer_open: bool,
+    pub settings_open: bool,
+    pub snipper_open: bool,
+    pub onboarding_open: bool,
+    pub focus_unlocked: bool,
+}
+
+#[derive(Debug)]
+struct CoordinatorState {
+    hud_visible: bool,
+    answer_open: bool,
+    settings_open: bool,
+    snipper_open: bool,
+    onboarding_open: bool,
+    focus_unlocked: bool,
+    settings_centered: bool,
+    pill_origin: Option<(i32, i32)>,
+}
+
+impl Default for CoordinatorState {
+    fn default() -> Self {
+        Self {
+            hud_visible: true,
+            answer_open: false,
+            settings_open: false,
+            snipper_open: false,
+            onboarding_open: false,
+            focus_unlocked: false,
+            settings_centered: false,
+            pill_origin: None,
+        }
+    }
+}
+
+/// Returns true only when OS-level HWND flags or affinity need updating across windows.
+pub fn stealth_hw_changed(prev: &StealthConfig, next: &StealthConfig) -> bool {
+    prev.exclude_from_capture != next.exclude_from_capture
+        || prev.non_activating != next.non_activating
+        || prev.opaque_mode != next.opaque_mode
+        || prev.click_through != next.click_through
+        || prev.lock_cursor != next.lock_cursor
+}
+
+fn per_window_stealth_config(label: &str, config: &StealthConfig) -> StealthConfig {
+    let mut cfg = config.clone();
+    // Interactive windows (`settings`, `onboarding`, `snipper`) must never become click-through.
+    if label != "pill" && label != "answer" {
+        cfg.click_through = false;
+    }
+    cfg
+}
+
+/// Owns unified visibility, positioning, and stealth state across all HUD windows atomically.
+#[derive(Default)]
+pub struct WindowCoordinator {
+    state: Mutex<CoordinatorState>,
+}
+
+impl WindowCoordinator {
+    pub fn snapshot(&self) -> HudVisibilitySnapshot {
+        self.state.lock().map_or_else(
+            |_| HudVisibilitySnapshot {
+                hud_visible: true,
+                answer_open: false,
+                settings_open: false,
+                snipper_open: false,
+                onboarding_open: false,
+                focus_unlocked: false,
+            },
+            |guard| HudVisibilitySnapshot {
+                hud_visible: guard.hud_visible,
+                answer_open: guard.answer_open,
+                settings_open: guard.settings_open,
+                snipper_open: guard.snipper_open,
+                onboarding_open: guard.onboarding_open,
+                focus_unlocked: guard.focus_unlocked,
+            },
+        )
+    }
+
+    fn emit_visibility(&self, app: &AppHandle) {
+        let snap = self.snapshot();
+        let _ = app.emit("hud:visibility-changed", &snap);
+    }
+
+    pub fn is_window_actually_visible(&self, app: &AppHandle, label: &str) -> bool {
+        let Some(win) = app.get_webview_window(label) else {
+            return false;
+        };
+        #[cfg(target_os = "windows")]
+        {
+            win.hwnd()
+                .ok()
+                .map(|raw| is_window_visible_raw(raw.0 as usize))
+                .unwrap_or_else(|| win.is_visible().unwrap_or(false))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            win.is_visible().unwrap_or(false)
+        }
+    }
+
+    pub fn initialize_hud(
+        &self,
+        app: &AppHandle,
+        settings: &AppSettings,
+    ) -> Result<StealthStatus, String> {
+        let mut pill_status: Option<StealthStatus> = None;
+
+        for label in ALL_OVERLAY_LABELS {
+            if let Some(win) = app.get_webview_window(label) {
+                let allow_focus = label == "settings" || label == "onboarding";
+                let per_win = per_window_stealth_config(label, &settings.stealth);
+                let st = apply_window_stealth_state(&win, &per_win, allow_focus)?;
+                if label == "pill" {
+                    pill_status = Some(st);
+                }
+            }
+        }
+
+        if let Some(pill) = app.get_webview_window("pill") {
+            let has_origin = self.state.lock().ok().and_then(|g| g.pill_origin).is_some();
+            let (x, y) = self.position_pill_top_center(&pill, PILL_HEIGHT_COLLAPSED, has_origin)?;
+            if let Ok(mut guard) = self.state.lock() {
+                guard.pill_origin = Some((x, y));
+                guard.hud_visible = true;
+            }
+            show_no_activate(&pill, true)?;
+        }
+
+        if !settings.onboarding_completed
+            && let Some(onboarding) = app.get_webview_window("onboarding")
+        {
+            if let Ok(mut guard) = self.state.lock() {
+                guard.onboarding_open = true;
+                guard.focus_unlocked = true;
+            }
+            set_focus_unlock_flag(true);
+            let _ = onboarding.center();
+            show_focused_window(&onboarding, &settings.stealth)?;
+        }
+
+        Ok(pill_status.unwrap_or_else(platform::current_stealth_status))
+    }
+
+    /// Re-asserts startup onboarding/pill surfaces once the OS event loop and WebViews have booted.
+    pub fn ensure_startup_surfaces(&self, app: &AppHandle, settings: &AppSettings) {
+        #[cfg(target_os = "linux")]
+        if self.snapshot().hud_visible
+            && let Some(pill) = app.get_webview_window("pill")
+        {
+            let _ = self.position_pill_top_center(&pill, PILL_HEIGHT_COLLAPSED, true);
+        }
+        if !settings.onboarding_completed
+            && self.snapshot().hud_visible
+            && let Some(onboarding) = app.get_webview_window("onboarding")
+        {
+            let _ = onboarding.center();
+            let _ = show_focused_window(&onboarding, &settings.stealth);
+        }
+    }
+
+    pub fn apply_stealth_to_all(
+        &self,
+        app: &AppHandle,
+        config: &StealthConfig,
+    ) -> Result<StealthStatus, String> {
+        let snap = self.snapshot();
+        let mut pill_status: Option<StealthStatus> = None;
+        for label in ALL_OVERLAY_LABELS {
+            if let Some(win) = app.get_webview_window(label) {
+                let window_focus_allowed = label == "settings"
+                    || label == "onboarding"
+                    || (label == "snipper" && snap.snipper_open)
+                    || (snap.focus_unlocked && label == "answer");
+                let per_win = per_window_stealth_config(label, config);
+                let st = apply_window_stealth_state(&win, &per_win, window_focus_allowed)?;
+                if label == "pill" {
+                    pill_status = Some(st);
+                }
+            }
+        }
+        let latest = pill_status.unwrap_or_else(platform::current_stealth_status);
+        let _ = app.emit("hud:stealth-changed", &latest);
+        Ok(latest)
+    }
+
+    pub fn toggle_all_visibility(
+        &self,
+        app: &AppHandle,
+        stealth: &StealthConfig,
+    ) -> Result<HudVisibilitySnapshot, String> {
+        let (next_visible, has_origin, answer_open, settings_open, onboarding_open) = {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| "coordinator lock poisoned".to_string())?;
+            let next = !guard.hud_visible;
+            guard.hud_visible = next;
+            if !next {
+                guard.snipper_open = false;
+                guard.focus_unlocked = false;
+            } else {
+                guard.focus_unlocked = guard.settings_open || guard.onboarding_open;
+            }
+            (
+                next,
+                guard.pill_origin.is_some(),
+                guard.answer_open,
+                guard.settings_open,
+                guard.onboarding_open,
+            )
+        };
+
+        if !next_visible {
+            set_focus_unlock_flag(false);
+            if let Some(pill) = app.get_webview_window("pill") {
+                let _ = self.position_pill_top_center(&pill, PILL_HEIGHT_COLLAPSED, has_origin);
+            }
+            for label in ALL_OVERLAY_LABELS {
+                if let Some(win) = app.get_webview_window(label) {
+                    hide_instant(&win)?;
+                }
+            }
+        } else {
+            if let Some(pill) = app.get_webview_window("pill") {
+                show_no_activate(&pill, true)?;
+            }
+            if answer_open && let Some(answer) = app.get_webview_window("answer") {
+                show_no_activate(&answer, true)?;
+            }
+            if settings_open && let Some(settings_win) = app.get_webview_window("settings") {
+                set_focus_unlock_flag(true);
+                show_focused_window(&settings_win, stealth)?;
+            }
+            if onboarding_open && let Some(onboarding) = app.get_webview_window("onboarding") {
+                set_focus_unlock_flag(true);
+                show_focused_window(&onboarding, stealth)?;
+            }
+        }
+
+        let snap = self.snapshot();
+        let _ = app.emit("hud:visibility-changed", &snap);
+        Ok(snap)
+    }
+
+    pub fn panic_wipe(&self, app: &AppHandle) -> Result<HudVisibilitySnapshot, String> {
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| "coordinator lock poisoned".to_string())?;
+            guard.hud_visible = false;
+            guard.answer_open = false;
+            guard.settings_open = false;
+            guard.snipper_open = false;
+            guard.onboarding_open = false;
+            guard.focus_unlocked = false;
+        }
+        set_focus_unlock_flag(false);
+
+        for label in ALL_OVERLAY_LABELS {
+            if let Some(win) = app.get_webview_window(label)
+                && let Err(err) = hide_instant(&win)
+            {
+                warn!(window = %label, error = %err, "panic hide warning");
+            }
+        }
+
+        let snap = self.snapshot();
+        let _ = app.emit("hud:panic-wipe", ());
+        let _ = app.emit("hud:visibility-changed", &snap);
+        Ok(snap)
+    }
+
+    pub fn set_pill_popover(&self, app: &AppHandle, expanded: bool) -> Result<(), String> {
+        let pill = app
+            .get_webview_window("pill")
+            .ok_or_else(|| "pill window unavailable".to_string())?;
+        let target_h = if expanded {
+            PILL_HEIGHT_POPOVER
+        } else {
+            PILL_HEIGHT_COLLAPSED
+        };
+        let has_origin = self.state.lock().ok().and_then(|g| g.pill_origin).is_some();
+        let (x, y) = self.position_pill_top_center(&pill, target_h, has_origin)?;
+        if let Ok(mut guard) = self.state.lock() {
+            guard.pill_origin = Some((x, y));
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let watch_gen = POPOVER_WATCH_GEN
+                .fetch_add(1, Ordering::SeqCst)
+                .saturating_add(1);
+            if expanded && let Ok(raw_hwnd) = pill.hwnd() {
+                let pill_hwnd = raw_hwnd.0 as usize;
+                let initial_fg = foreground_hwnd_raw();
+                let app_handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    watch_popover_outside_interaction(app_handle, pill_hwnd, initial_fg, watch_gen)
+                        .await;
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn open_answer_deck(&self, app: &AppHandle, gap_px: u32) -> Result<(), String> {
+        let pill = app
+            .get_webview_window("pill")
+            .ok_or_else(|| "pill window unavailable".to_string())?;
+        let answer = app
+            .get_webview_window("answer")
+            .ok_or_else(|| "answer window unavailable".to_string())?;
+
+        let scale = pill.scale_factor().unwrap_or(1.0);
+        let pill_pos = pill.outer_position().unwrap_or_default();
+        let pill_w_physical = (f64::from(PILL_WIDTH_LOGICAL) * scale).round() as i32;
+        let gap_physical = (f64::from(gap_px) * scale).round() as i32;
+        let collapsed_h_physical = (f64::from(PILL_HEIGHT_COLLAPSED) * scale).round() as i32;
+        let default_w = (980.0 * scale).round() as i32;
+        let default_h = (640.0 * scale).round() as i32;
+        let min_w = (700.0 * scale).round() as i32;
+        let min_h = (420.0 * scale).round() as i32;
+
+        // Preserve user resize when opening again; fall back to default 980x640 otherwise.
+        let (width_physical, answer_h_physical) = match answer.outer_size() {
+            Ok(sz) if sz.width as i32 >= min_w && sz.height as i32 >= min_h => {
+                (sz.width as i32, sz.height as i32)
+            }
+            _ => (default_w, default_h),
+        };
+
+        let mut target_x = pill_pos.x - (width_physical - pill_w_physical) / 2;
+        let mut target_y = pill_pos.y + collapsed_h_physical + gap_physical;
+        if let Ok(Some(mon)) = pill.current_monitor() {
+            let mon_pos = mon.position();
+            let mon_w = mon.size().width as i32;
+            let mon_h = mon.size().height as i32;
+            let max_x = mon_pos.x + (mon_w - width_physical).max(0);
+            let max_y = mon_pos.y + (mon_h - answer_h_physical).max(0);
+            target_x = target_x.clamp(mon_pos.x, max_x);
+            if target_y > max_y {
+                let above_y = pill_pos.y - answer_h_physical - gap_physical;
+                target_y = if above_y >= mon_pos.y { above_y } else { max_y };
+            }
+            target_y = target_y.clamp(mon_pos.y, max_y);
+        }
+
+        set_rect_no_activate(
+            &answer,
+            target_x,
+            target_y,
+            width_physical,
+            answer_h_physical,
+        )?;
+        show_no_activate(&answer, true)?;
+
+        if let Ok(mut guard) = self.state.lock() {
+            guard.answer_open = true;
+            if self.is_window_actually_visible(app, "pill") {
+                guard.hud_visible = true;
+            }
+        }
+        self.emit_visibility(app);
+        Ok(())
+    }
+
+    pub fn close_answer_deck(&self, app: &AppHandle) -> Result<(), String> {
+        if let Some(answer) = app.get_webview_window("answer") {
+            hide_instant(&answer)?;
+        }
+        if let Ok(mut guard) = self.state.lock() {
+            guard.answer_open = false;
+            guard.focus_unlocked =
+                guard.settings_open || guard.onboarding_open || guard.snipper_open;
+            set_focus_unlock_flag(guard.focus_unlocked);
+        }
+        self.emit_visibility(app);
+        Ok(())
+    }
+
+    pub fn open_snipper(&self, app: &AppHandle, stealth: &StealthConfig) -> Result<(), String> {
+        let snipper = app
+            .get_webview_window("snipper")
+            .ok_or_else(|| "snipper window unavailable".to_string())?;
+
+        // Choose the monitor currently under the user's mouse cursor, falling back to pill/primary monitor.
+        let cursor_pos = {
+            #[cfg(target_os = "windows")]
+            {
+                cursor_position_raw()
+            }
+            #[cfg(target_os = "linux")]
+            {
+                crate::platform::linux::stealth::cursor_position_linux()
+            }
+            #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+            {
+                None
+            }
+        };
+        let cursor_mon = cursor_pos.and_then(|(cx, cy)| {
+            snipper.available_monitors().ok().and_then(|mons| {
+                mons.into_iter().find(|m| {
+                    let p = m.position();
+                    let s = m.size();
+                    cx >= p.x
+                        && cx < p.x + s.width as i32
+                        && cy >= p.y
+                        && cy < p.y + s.height as i32
+                })
+            })
+        });
+
+        let monitor = cursor_mon
+            .or_else(|| {
+                app.get_webview_window("pill")
+                    .and_then(|p| p.current_monitor().ok().flatten())
+            })
+            .or_else(|| snipper.primary_monitor().ok().flatten());
+        if let Some(m) = monitor {
+            let pos = m.position();
+            let size = m.size();
+            set_rect_no_activate(
+                &snipper,
+                pos.x,
+                pos.y,
+                size.width as i32,
+                size.height as i32,
+            )?;
+        }
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
+            let _ = snipper.set_fullscreen(true);
+        }
+        let _ = app.emit_to("snipper", "hud:snipper-opened", ());
+        self.set_window_visible(app, "snipper", true, true, stealth)
+    }
+
+    pub fn close_snipper(&self, app: &AppHandle, stealth: &StealthConfig) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        if let Some(snipper) = app.get_webview_window("snipper") {
+            let _ = snipper.set_fullscreen(false);
+        }
+        self.set_window_visible(app, "snipper", false, false, stealth)
+    }
+
+    pub fn set_toast_window_visible(&self, app: &AppHandle, visible: bool) -> Result<(), String> {
+        let Some(toast) = app.get_webview_window("toast") else {
+            return Ok(());
+        };
+        if !visible {
+            return hide_instant(&toast);
+        }
+        let monitor = app
+            .get_webview_window("pill")
+            .and_then(|p| p.current_monitor().ok().flatten())
+            .or_else(|| toast.primary_monitor().ok().flatten());
+        let (mon_x, mon_y, mon_w, mon_h, scale) = if let Some(m) = monitor {
+            let p = m.position();
+            let s = m.size();
+            (p.x, p.y, s.width as i32, s.height as i32, m.scale_factor())
+        } else {
+            (0, 0, 1920, 1080, 1.0)
+        };
+        let w = (f64::from(TOAST_WIDTH_LOGICAL) * scale).round() as i32;
+        let h = (f64::from(TOAST_HEIGHT_LOGICAL) * scale).round() as i32;
+        let margin = (f64::from(TOAST_MARGIN_LOGICAL) * scale).round() as i32;
+        let x = mon_x + (mon_w - w - margin).max(0);
+        let y = mon_y + (mon_h - h - margin).max(0);
+        set_rect_no_activate(&toast, x, y, w, h)?;
+        show_no_activate(&toast, true)
+    }
+
+    pub fn set_window_visible(
+        &self,
+        app: &AppHandle,
+        label: &str,
+        visible: bool,
+        focus: bool,
+        stealth: &StealthConfig,
+    ) -> Result<(), String> {
+        let win = app
+            .get_webview_window(label)
+            .ok_or_else(|| format!("window `{label}` not found"))?;
+        if visible {
+            if label == "onboarding" {
+                let _ = win.center();
+            } else if label == "settings" {
+                let should_center = self
+                    .state
+                    .lock()
+                    .map(|mut g| {
+                        let first = !g.settings_centered;
+                        g.settings_centered = true;
+                        first
+                    })
+                    .unwrap_or(false);
+                if should_center {
+                    let _ = win.center();
+                }
+            }
+            if focus {
+                set_focus_unlock_flag(true);
+                show_focused_window(&win, stealth)?;
+            } else {
+                set_focusable_flag(&win, false);
+                show_no_activate(&win, true)?;
+            }
+        } else {
+            hide_instant(&win)?;
+            if label == "snipper" {
+                set_focusable_flag(&win, false);
+            }
+        }
+        if let Ok(mut guard) = self.state.lock() {
+            match label {
+                "answer" => guard.answer_open = visible,
+                "settings" => guard.settings_open = visible,
+                "snipper" => guard.snipper_open = visible,
+                "onboarding" => guard.onboarding_open = visible,
+                _ => {}
+            }
+            guard.focus_unlocked = guard.settings_open
+                || guard.onboarding_open
+                || guard.snipper_open
+                || (visible && focus);
+            set_focus_unlock_flag(guard.focus_unlocked);
+        }
+        self.emit_visibility(app);
+        Ok(())
+    }
+
+    pub fn set_input_focus_unlock(
+        &self,
+        app: &AppHandle,
+        label: &str,
+        settings: &AppSettings,
+        unlocked: bool,
+    ) -> Result<StealthStatus, String> {
+        set_focus_unlock_flag(unlocked);
+        if let Ok(mut guard) = self.state.lock() {
+            guard.focus_unlocked = unlocked;
+        }
+        let win = app
+            .get_webview_window(label)
+            .ok_or_else(|| format!("window `{label}` not found"))?;
+        let per_win = per_window_stealth_config(label, &settings.stealth);
+        let status = apply_window_stealth_state(&win, &per_win, unlocked)?;
+        if unlocked {
+            #[cfg(target_os = "windows")]
+            let _ = focus_window_synced(&win);
+            #[cfg(not(target_os = "windows"))]
+            let _ = win.set_focus();
+        }
+        Ok(status)
+    }
+
+    pub fn begin_window_drag(&self, window: &WebviewWindow) -> Result<(), String> {
+        #[cfg(target_os = "windows")]
+        {
+            begin_window_drag_windows(window)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            window.start_dragging().map_err(|e| e.to_string())
+        }
+    }
+
+    fn position_pill_top_center(
+        &self,
+        pill: &WebviewWindow,
+        logical_h: i32,
+        preserve_origin: bool,
+    ) -> Result<(i32, i32), String> {
+        let monitor = pill
+            .current_monitor()
+            .map_err(|e| e.to_string())?
+            .or_else(|| pill.primary_monitor().ok().flatten());
+
+        let (mon_x, mon_y, mon_w, scale) = if let Some(m) = monitor {
+            let pos = m.position();
+            let size = m.size();
+            (pos.x, pos.y, size.width as i32, m.scale_factor())
+        } else {
+            (0, 0, 1920, 1.0)
+        };
+
+        let physical_w = (f64::from(PILL_WIDTH_LOGICAL) * scale).round() as i32;
+        let physical_h = (f64::from(logical_h) * scale).round() as i32;
+        let top_offset = (f64::from(TOP_MARGIN_LOGICAL) * scale).round() as i32;
+
+        // Preserve user horizontal drag once placed, keeping top anchor consistent.
+        let current_x = pill
+            .outer_position()
+            .map(|p| p.x)
+            .ok()
+            .filter(|_| preserve_origin);
+
+        let x = current_x.unwrap_or_else(|| mon_x + (mon_w - physical_w) / 2);
+        let y = pill
+            .outer_position()
+            .map(|p| p.y)
+            .ok()
+            .filter(|_| preserve_origin)
+            .unwrap_or(mon_y + top_offset);
+
+        set_rect_no_activate(pill, x, y, physical_w, physical_h)?;
+        Ok((x, y))
+    }
+}
+
+fn apply_window_stealth_state(
+    window: &WebviewWindow,
+    config: &StealthConfig,
+    allow_focus: bool,
+) -> Result<StealthStatus, String> {
+    #[cfg(target_os = "windows")]
+    {
+        WindowsStealth.apply_with_focus_state(window, config, allow_focus)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::platform::linux::stealth::LinuxStealth.apply_with_focus_state(
+            window,
+            config,
+            allow_focus,
+        )
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = allow_focus;
+        platform::apply_window_stealth(window, config)
+    }
+}
+
+fn show_focused_window(window: &WebviewWindow, config: &StealthConfig) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        show_window_focused_synced(window, config)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = config;
+        let _ = window.set_always_on_top(true);
+        let _ = window.set_focusable(true);
+        window.show().map_err(|e| e.to_string())?;
+        let _ = window.set_focus();
+        Ok(())
+    }
+}
+
+fn show_no_activate(window: &WebviewWindow, topmost: bool) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        show_window_no_activate(window, topmost)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window.set_always_on_top(topmost);
+        window.show().map_err(|e| e.to_string())
+    }
+}
+
+fn hide_instant(window: &WebviewWindow) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        hide_window_instant(window)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        window.hide().map_err(|e| e.to_string())
+    }
+}
+
+fn set_rect_no_activate(
+    window: &WebviewWindow,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        set_window_rect_no_activate(window, x, y, w, h)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        use tauri::{PhysicalPosition, PhysicalSize};
+        let target_w = w.max(1) as u32;
+        let target_h = h.max(1) as u32;
+        #[cfg(target_os = "linux")]
+        if matches!(
+            window.label(),
+            "pill" | "settings" | "onboarding" | "snipper" | "toast"
+        ) {
+            // GTK3 clamps non-resizable WebKitGTK windows to ~200px height unless resizable with explicit bounds.
+            let phys = PhysicalSize::new(target_w, target_h);
+            let _ = window.set_resizable(true);
+            let _ = window.set_min_size(Some(phys));
+            let _ = window.set_max_size(Some(phys));
+        }
+        // Wayland compositors disallow client-driven positioning on top-level windows; keep best-effort.
+        let _ = window.set_position(PhysicalPosition::new(x, y));
+        window
+            .set_size(PhysicalSize::new(target_w, target_h))
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn set_focus_unlock_flag(unlocked: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        set_runtime_focus_unlock(unlocked);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = unlocked;
+    }
+}
+
+fn set_focusable_flag(window: &WebviewWindow, focusable: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = set_window_focusable_style(window, focusable);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window.set_focusable(focusable);
+    }
+}
+
+#[cfg(target_os = "windows")]
+async fn watch_popover_outside_interaction(
+    app: AppHandle,
+    pill_hwnd: usize,
+    initial_fg: usize,
+    generation: u64,
+) {
+    // Allow 240ms grace so opening click and SWP resize settle before polling outside clicks.
+    tokio::time::sleep(Duration::from_millis(240)).await;
+    let mut saw_mouse_down = any_mouse_button_down();
+    loop {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        if POPOVER_WATCH_GEN.load(Ordering::Acquire) != generation {
+            return;
+        }
+        if !is_window_visible_raw(pill_hwnd) {
+            break;
+        }
+        let fg = foreground_hwnd_raw();
+        let fg_switched = initial_fg != 0 && fg != 0 && fg != initial_fg && fg != pill_hwnd;
+        let mouse_down = any_mouse_button_down();
+        let clicked_outside = mouse_down && !saw_mouse_down && !cursor_inside_window_raw(pill_hwnd);
+        saw_mouse_down = mouse_down;
+
+        if fg_switched || clicked_outside {
+            break;
+        }
+    }
+
+    if POPOVER_WATCH_GEN.load(Ordering::Acquire) != generation {
+        return;
+    }
+    let _ = app.emit_to("pill", "hud:collapse-popovers", ());
+    if let Some(pill) = app.get_webview_window("pill") {
+        let app_clone = app.clone();
+        let _ = pill.run_on_main_thread(move || {
+            if POPOVER_WATCH_GEN.load(Ordering::Acquire) != generation {
+                return;
+            }
+            if let Some(pill_win) = app_clone.get_webview_window("pill") {
+                let scale = pill_win.scale_factor().unwrap_or(1.0);
+                let w = (f64::from(PILL_WIDTH_LOGICAL) * scale).round() as i32;
+                let h = (f64::from(PILL_HEIGHT_COLLAPSED) * scale).round() as i32;
+                if let Ok(pos) = pill_win.outer_position() {
+                    let _ = set_rect_no_activate(&pill_win, pos.x, pos.y, w, h);
+                }
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn per_window_stealth_config_never_applies_click_through_to_settings_or_onboarding() {
+        let cfg = StealthConfig {
+            click_through: true,
+            ..Default::default()
+        };
+
+        assert!(!per_window_stealth_config("settings", &cfg).click_through);
+        assert!(!per_window_stealth_config("onboarding", &cfg).click_through);
+        assert!(!per_window_stealth_config("snipper", &cfg).click_through);
+        assert!(per_window_stealth_config("pill", &cfg).click_through);
+        assert!(per_window_stealth_config("answer", &cfg).click_through);
+    }
+
+    #[test]
+    fn stealth_hw_changed_ignores_opacity_only_slider_changes() {
+        let mut next = StealthConfig {
+            opacity: 0.55,
+            ..Default::default()
+        };
+        assert!(!stealth_hw_changed(&StealthConfig::default(), &next));
+
+        next.click_through = true;
+        assert!(stealth_hw_changed(&StealthConfig::default(), &next));
+    }
+}

@@ -1,0 +1,217 @@
+use crate::platform::traits::{
+    CaptureRect, CapturedFrame, ScreenGrabber, swap_rb_channels_in_place,
+};
+pub use crate::platform::traits::{
+    encode_frame_jpeg, frame_fingerprint, resolve_physical_rect, resolve_physical_rect_with_origin,
+};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SRCCOPY, SelectObject,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+};
+
+#[derive(Default)]
+pub struct WindowsScreenGrabber {
+    pub scale_factor: f64,
+    pub origin_override: Option<(i32, i32)>,
+}
+
+impl WindowsScreenGrabber {
+    pub fn with_scale(scale_factor: f64) -> Self {
+        Self {
+            scale_factor,
+            origin_override: None,
+        }
+    }
+
+    pub fn with_scale_and_origin(scale_factor: f64, origin_override: Option<(i32, i32)>) -> Self {
+        Self {
+            scale_factor,
+            origin_override,
+        }
+    }
+
+    pub fn virtual_desktop_bounds() -> CaptureRect {
+        unsafe {
+            let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let w = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1) as u32;
+            let h = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1) as u32;
+            CaptureRect {
+                x,
+                y,
+                width: w,
+                height: h,
+            }
+        }
+    }
+}
+
+impl ScreenGrabber for WindowsScreenGrabber {
+    fn capture_screen(&self, rect: Option<CaptureRect>) -> Result<CapturedFrame, String> {
+        let desktop = Self::virtual_desktop_bounds();
+        let target = resolve_physical_rect_with_origin(
+            rect,
+            desktop,
+            self.origin_override,
+            self.scale_factor,
+        );
+        let width = target.width as i32;
+        let height = target.height as i32;
+
+        unsafe {
+            let screen_dc = GetDC(None);
+            if screen_dc.is_invalid() {
+                return Err("GetDC(NULL) failed".to_string());
+            }
+            let mem_dc = CreateCompatibleDC(Some(screen_dc));
+            if mem_dc.is_invalid() {
+                let _ = ReleaseDC(None, screen_dc);
+                return Err("CreateCompatibleDC failed".to_string());
+            }
+            let bitmap = CreateCompatibleBitmap(screen_dc, width, height);
+            if bitmap.is_invalid() {
+                let _ = DeleteDC(mem_dc);
+                let _ = ReleaseDC(None, screen_dc);
+                return Err("CreateCompatibleBitmap failed".to_string());
+            }
+
+            let old_obj = SelectObject(mem_dc, bitmap.into());
+            let blt_res = BitBlt(
+                mem_dc,
+                0,
+                0,
+                width,
+                height,
+                Some(screen_dc),
+                target.x,
+                target.y,
+                SRCCOPY,
+            );
+
+            let mut pixels = vec![0u8; (width as usize) * (height as usize) * 4];
+            let mut bi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width,
+                    biHeight: -height, // Top-down scanlines
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+
+            let scanlines = GetDIBits(
+                mem_dc,
+                bitmap,
+                0,
+                target.height,
+                Some(pixels.as_mut_ptr().cast()),
+                &mut bi,
+                DIB_RGB_COLORS,
+            );
+
+            let _ = SelectObject(mem_dc, old_obj);
+            let _ = DeleteObject(bitmap.into());
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(None, screen_dc);
+
+            if blt_res.is_err() || scanlines == 0 {
+                return Err("BitBlt/GetDIBits screen capture failed".to_string());
+            }
+
+            // Convert Win32 BGRA pixels to standard RGBA order with opaque alpha.
+            swap_rb_channels_in_place(&mut pixels);
+            for px in pixels.as_chunks_mut::<4>().0 {
+                px[3] = 255;
+            }
+
+            Ok(CapturedFrame {
+                width: target.width,
+                height: target.height,
+                scale_factor: self.scale_factor,
+                rgba: pixels,
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_physical_rect_scales_hidpi_and_clamps_to_desktop() {
+        let desktop = CaptureRect {
+            x: 0,
+            y: 0,
+            width: 3840,
+            height: 2160,
+        };
+        let logical = CaptureRect {
+            x: 100,
+            y: 200,
+            width: 800,
+            height: 600,
+        };
+        let scaled = resolve_physical_rect(Some(logical), desktop, 1.5);
+        assert_eq!(
+            scaled,
+            CaptureRect {
+                x: 150,
+                y: 300,
+                width: 1200,
+                height: 900,
+            }
+        );
+
+        let overflowing = CaptureRect {
+            x: 3600,
+            y: 2000,
+            width: 900,
+            height: 900,
+        };
+        let clamped = resolve_physical_rect(Some(overflowing), desktop, 1.0);
+        assert_eq!(clamped.x, 3600);
+        assert_eq!(clamped.width, 240);
+        assert_eq!(clamped.height, 160);
+    }
+
+    #[test]
+    fn resolve_physical_rect_with_monitor_origin_maps_secondary_display() {
+        let desktop = CaptureRect {
+            x: -1920,
+            y: 0,
+            width: 3840,
+            height: 1080,
+        };
+        let logical = CaptureRect {
+            x: 100,
+            y: 50,
+            width: 400,
+            height: 300,
+        };
+        let mapped = resolve_physical_rect_with_origin(Some(logical), desktop, Some((0, 0)), 1.0);
+        assert_eq!(
+            mapped,
+            CaptureRect {
+                x: 100,
+                y: 50,
+                width: 400,
+                height: 300,
+            }
+        );
+    }
+
+    #[test]
+    fn frame_fingerprint_changes_when_pixel_buffer_changes() {
+        let a = vec![12u8; 4096];
+        let mut b = a.clone();
+        b[1024] = 99;
+        assert_ne!(frame_fingerprint(&a), frame_fingerprint(&b));
+    }
+}

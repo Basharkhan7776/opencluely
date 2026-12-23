@@ -1,0 +1,16 @@
+# OpenCluely security disclosures
+# https://github.com/basharkhan7776/OpenCluely
+# Format: https://securitytxt.org/
+
+Contact: https://github.com/basharkhan7776/OpenCluely/security/advisories/new
+Contact: https://github.com/basharkhan7776/OpenCluely/issues
+
+Expires: 2027-12-31T23:59:59z
+Preferred-Languages: en
+Canonical: https://github.com/basharkhan7776/OpenCluely/blob/main/webapp/.well-known/security.txt
+
+# OpenCluely is open source under the MIT license. There is no paid
+# security bounty program, but genuine reports are welcomed and credited.
+
+Policy: https://github.com/basharkhan7776/OpenCluely/blob/main/SECURITY.md
+Acknowledgments: https://github.com/basharkhan7776/OpenCluely/security/advisories

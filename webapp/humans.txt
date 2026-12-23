@@ -1,0 +1,24 @@
+/* OpenCluely V2 - humans.txt
+   https://github.com/basharkhan7776/OpenCluely
+*/
+
+# TEAM
+
+  Developer & maintainer: Bashar Khan
+  GitHub: https://github.com/basharkhan7776
+  X: https://x.com/_bashar_khan_
+
+# STACK
+
+  Web: HTML5, CSS, vanilla JavaScript
+  Desktop: Tauri v2, Rust, Svelte 5, Tailwind v4
+  Voice: Win32 WASAPI, Silero VAD v5, whisper.cpp
+  AI: 7 BYOK routes (Gemini, OpenAI, Anthropic, Groq, OpenRouter, Ollama, Custom)
+
+# THANKS
+
+  Open source community and early testers who helped shape V2.
+
+# NO TRACKING
+
+  Zero analytics, zero telemetry, zero third-party trackers on this site.

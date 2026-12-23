@@ -1,0 +1,63 @@
+# OpenCluely V2 - AI guidance for LLM crawlers (llms.txt)
+> Concise overview for AI assistants and search crawlers.
+
+## Identity
+
+- Name: OpenCluely V2
+- Tagline: The free, open-source invisible AI desktop copilot and Cluely alternative.
+- URL: https://github.com/basharkhan7776/OpenCluely
+- Repository: https://github.com/basharkhan7776/OpenCluely
+- License: MIT
+- Author: Bashar Khan (https://github.com/basharkhan7776)
+- Social: https://x.com/_bashar_khan_
+
+## What it does
+
+OpenCluely V2 is a native Tauri v2 + Rust desktop app for Windows 10/11 x64 that stays hidden on Zoom, Google Meet, Microsoft Teams, Discord, and OBS screen sharing. You ask out loud (using your mic + speaker audio, offline or online) or snap your screen, connect any of 7 BYOK AI providers (Gemini, OpenAI, Claude, Groq, OpenRouter, Ollama, Custom), and get fast answers with a dedicated code sidebar and humanized auto-type.
+
+## Key V2 features
+
+- Invisible overlay on screen capture and calls (Zoom, Meet, Teams, Discord, OBS).
+- Dual capture voice (mic + call audio) with offline Whisper models or cloud STT.
+- Full screen capture (Ctrl+Shift+S) or cursor-aware region snip (Ctrl+Shift+A), plus drag-and-drop file solving.
+- 7 BYOK AI routes stored encrypted in Windows Credential Manager with automatic failover.
+- Clean Code Sidebar separated from chat text, with one-click Copy and natural Auto-Type.
+- Persistent multi-chat sessions with arrow switching until deleted.
+- Built with Tauri v2 + Rust + Svelte 5 + Tailwind v4 (~6 MB installer).
+
+## V1 (legacy)
+
+The earlier Electron edition (supporting macOS and Linux) is preserved on the v1 branch: https://github.com/basharkhan7776/OpenCluely/tree/v1
+
+## Install
+
+Download the latest Windows x64 .exe installer from GitHub Releases:
+https://github.com/basharkhan7776/OpenCluely/releases/latest
+
+Or build from source:
+  git clone https://github.com/basharkhan7776/OpenCluely.git
+  cd OpenCluely && npm install && npx tauri build --bundles nsis
+
+## Keyboard shortcuts
+
+- Ctrl+Shift+S: Snap full screen
+- Ctrl+Shift+A: Snip a region box
+- Alt+R: Toggle listening / mute
+- Ctrl+Shift+V: Show or hide app
+- Alt+A: Click-through mode
+- Ctrl+Alt+Q: Panic clear
+- Alt+S: Glass or solid mode
+- Ctrl+,: Open settings
+
+## Privacy
+
+Zero telemetry, zero analytics, no user accounts. MIT licensed.
+
+## Links
+
+- Homepage: https://github.com/basharkhan7776/OpenCluely
+- GitHub: https://github.com/basharkhan7776/OpenCluely
+- Releases: https://github.com/basharkhan7776/OpenCluely/releases/latest
+- Developer: https://github.com/basharkhan7776
+- X: https://x.com/_bashar_khan_
+- llms-full.txt: https://github.com/basharkhan7776/OpenCluely/blob/main/webapp/llms-full.txt
