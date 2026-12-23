@@ -26,9 +26,9 @@ pub const ALL_OVERLAY_LABELS: [&str; 6] = [
     "onboarding",
     "toast",
 ];
-pub const PILL_WIDTH_LOGICAL: i32 = 680;
+pub const PILL_WIDTH_LOGICAL: i32 = 720;
 pub const PILL_HEIGHT_COLLAPSED: i32 = 56;
-pub const PILL_HEIGHT_POPOVER: i32 = 316;
+pub const PILL_HEIGHT_POPOVER: i32 = 340;
 pub const TOAST_WIDTH_LOGICAL: i32 = 420;
 pub const TOAST_HEIGHT_LOGICAL: i32 = 240;
 pub const TOP_MARGIN_LOGICAL: i32 = 14;
@@ -36,6 +36,19 @@ pub const TOAST_MARGIN_LOGICAL: i32 = 18;
 
 #[cfg(target_os = "windows")]
 static POPOVER_WATCH_GEN: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MonitorInfo {
+    pub index: usize,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub x: i32,
+    pub y: i32,
+    pub scale_factor: f64,
+    pub is_primary: bool,
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -610,6 +623,96 @@ impl WindowCoordinator {
         {
             window.start_dragging().map_err(|e| e.to_string())
         }
+    }
+
+    pub fn list_monitors(&self, app: &AppHandle) -> Vec<MonitorInfo> {
+        let Some(pill) = app.get_webview_window("pill") else {
+            return Vec::new();
+        };
+        let primary = pill.primary_monitor().ok().flatten();
+        let monitors = pill.available_monitors().unwrap_or_default();
+        monitors
+            .into_iter()
+            .enumerate()
+            .map(|(index, m)| {
+                let p = m.position();
+                let s = m.size();
+                let is_primary = primary.as_ref().is_some_and(|pm| {
+                    pm.position().x == p.x
+                        && pm.position().y == p.y
+                        && pm.size().width == s.width
+                        && pm.size().height == s.height
+                });
+                MonitorInfo {
+                    index,
+                    name: m
+                        .name()
+                        .cloned()
+                        .unwrap_or_else(|| format!("Monitor {}", index + 1)),
+                    width: s.width,
+                    height: s.height,
+                    x: p.x,
+                    y: p.y,
+                    scale_factor: m.scale_factor(),
+                    is_primary,
+                }
+            })
+            .collect()
+    }
+
+    pub fn move_all_to_monitor(
+        &self,
+        app: &AppHandle,
+        index: usize,
+    ) -> Result<MonitorInfo, String> {
+        let pill = app
+            .get_webview_window("pill")
+            .ok_or_else(|| "pill window unavailable".to_string())?;
+        let monitors = pill.available_monitors().map_err(|e| e.to_string())?;
+        let target = monitors
+            .get(index)
+            .ok_or_else(|| format!("Monitor {index} not found"))?;
+        let pos = target.position();
+        let size = target.size();
+        let scale = target.scale_factor();
+        let pill_w = (f64::from(PILL_WIDTH_LOGICAL) * scale).round() as i32;
+        let pill_h = (f64::from(PILL_HEIGHT_COLLAPSED) * scale).round() as i32;
+        let margin = (f64::from(TOP_MARGIN_LOGICAL) * scale).round() as i32;
+        let px = pos.x + (size.width as i32 - pill_w).max(0) / 2;
+        let py = pos.y + margin;
+        set_rect_no_activate(&pill, px, py, pill_w, pill_h)?;
+        if let Ok(mut guard) = self.state.lock() {
+            guard.pill_origin = Some((px, py));
+        }
+
+        if let Some(answer) = app.get_webview_window("answer")
+            && let Ok(sz) = answer.outer_size()
+        {
+            let ax = pos.x + (size.width as i32 - sz.width as i32).max(0) / 2;
+            let ay = py + pill_h + (12.0 * scale).round() as i32;
+            let _ = set_rect_no_activate(&answer, ax, ay, sz.width as i32, sz.height as i32);
+        }
+
+        let primary = pill.primary_monitor().ok().flatten();
+        let is_primary = primary.as_ref().is_some_and(|pm| {
+            pm.position().x == pos.x
+                && pm.position().y == pos.y
+                && pm.size().width == size.width
+                && pm.size().height == size.height
+        });
+        Ok(MonitorInfo {
+            index,
+            name: target
+                .name()
+                .cloned()
+                .unwrap_or_else(|| format!("Monitor {}", index + 1)),
+            width: size.width,
+            height: size.height,
+            x: pos.x,
+            y: pos.y,
+            scale_factor: scale,
+            is_primary,
+        })
     }
 
     fn position_pill_top_center(

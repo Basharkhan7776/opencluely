@@ -1,5 +1,6 @@
 use crate::ai::harness::InferenceCancelFlag;
 use crate::ai::providers::{ChatMessage, InferenceRequest};
+use crate::ai::research::gather_research_context;
 use crate::ai::router::{StreamDelta, run_with_failover};
 use crate::config::secrets;
 use crate::config::settings::{AppSettings, AudioSourceMode, SttEngineMode};
@@ -7,8 +8,11 @@ use crate::platform::traits::{
     AudioCapture, AudioChunk, AudioSourceKind, CaptureRect, CapturedFrame, OcrEngine,
     ScreenGrabber, encode_frame_jpeg, frame_fingerprint,
 };
-use crate::skills::loader::resolve_system_prompt;
-use crate::skills::profile::CandidateProfile;
+use crate::skills::loader::resolve_system_prompt_with_research;
+use crate::skills::profile::{
+    CandidateProfile, DEFAULT_PERSON_CONTEXT_CHARS, compact_person_context, load_person_md,
+    parse_person_links,
+};
 use crate::stt::cloud_stt;
 use crate::stt::vad::{AdaptiveRmsVad, SileroVadGgml, TurnAction, TurnDetector, VadScorer};
 use crate::stt::whisper::{WhisperEngine, model_metadata};
@@ -139,6 +143,9 @@ pub struct PromptRunInput {
 impl PipelineRuntime {
     pub fn new(models_dir: PathBuf) -> Self {
         let http_client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(6))
+            .tcp_keepalive(Some(std::time::Duration::from_secs(30)))
+            .pool_max_idle_per_host(8)
             .timeout(std::time::Duration::from_secs(90))
             .build()
             .expect("failed building reqwest HTTPS client");
@@ -430,21 +437,73 @@ impl PipelineRuntime {
     where
         F: FnMut(StreamDelta),
     {
-        let sys_prompt = resolve_system_prompt(
+        let person_md = load_person_md(app)
+            .map(|(_, content)| content)
+            .unwrap_or_else(|_| profile.to_prompt_context());
+        let mut person_links = parse_person_links(&person_md);
+        if person_links.github_username.is_none() && !settings.github_username.trim().is_empty() {
+            person_links.github_username = Some(settings.github_username.trim().to_string());
+        }
+        let compact_person =
+            compact_person_context(&person_md, &input.prompt, DEFAULT_PERSON_CONTEXT_CHARS);
+
+        let research = gather_research_context(
+            &self.http_client,
+            settings,
+            &person_links,
+            &input.prompt,
+            |status_msg| {
+                on_delta(StreamDelta {
+                    request_id: input.request_id.clone(),
+                    kind: "status",
+                    provider: None,
+                    model: None,
+                    text: None,
+                    error: None,
+                    latency_ms: None,
+                    status: Some(status_msg.to_string()),
+                    sources: None,
+                    research_ms: None,
+                });
+            },
+        )
+        .await;
+
+        if !research.sources.is_empty() {
+            on_delta(StreamDelta {
+                request_id: input.request_id.clone(),
+                kind: "sources",
+                provider: None,
+                model: None,
+                text: None,
+                error: None,
+                latency_ms: None,
+                status: None,
+                sources: Some(research.sources.clone()),
+                research_ms: Some(research.elapsed_ms),
+            });
+        }
+
+        let sys_prompt = resolve_system_prompt_with_research(
             Some(app),
             &settings.active_skill,
             &settings.coding_language,
-            Some(&profile.to_prompt_context()),
+            Some(&compact_person),
+            (!research.context_block.is_empty()).then_some(research.context_block.as_str()),
+            (!settings.response_style_prompt.trim().is_empty())
+                .then_some(settings.response_style_prompt.as_str()),
         );
         let using_override = input.history_override.is_some();
-        let history = input
+        let raw_history = input
             .history_override
             .unwrap_or_else(|| self.snapshot_history());
+        let history = trim_history_for_speed(raw_history);
         let req = InferenceRequest {
             system_prompt: sys_prompt,
             history,
             user_prompt: input.prompt.clone(),
             image_jpeg: input.image_jpeg,
+            enable_google_search: research.enable_google_search,
         };
 
         let mut full_answer = String::new();
@@ -724,6 +783,26 @@ async fn transcribe_turn(
             .await
         }
     }
+}
+
+fn trim_history_for_speed(mut history: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    const MAX_PROMPT_HISTORY: usize = 10;
+    const MAX_OLD_ASSISTANT_CHARS: usize = 1800;
+    if history.len() > MAX_PROMPT_HISTORY {
+        let drop_count = history.len() - MAX_PROMPT_HISTORY;
+        history.drain(..drop_count);
+    }
+    let len = history.len();
+    for (idx, msg) in history.iter_mut().enumerate() {
+        if idx + 2 < len
+            && msg.role == "assistant"
+            && msg.text.chars().count() > MAX_OLD_ASSISTANT_CHARS
+        {
+            let truncated: String = msg.text.chars().take(MAX_OLD_ASSISTANT_CHARS).collect();
+            msg.text = format!("{truncated}\n...[trimmed for speed]");
+        }
+    }
+    history
 }
 
 fn speaker_label(source: AudioSourceKind) -> &'static str {

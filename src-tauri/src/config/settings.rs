@@ -12,7 +12,7 @@ pub enum AudioSourceMode {
     Dual,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum LlmProviderId {
     Agy,
@@ -38,6 +38,35 @@ pub enum HarnessProtocol {
     StreamJson,
     AcpStdio,
     PlainText,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WebSearchProvider {
+    #[default]
+    Auto,
+    GeminiGrounding,
+    DuckDuckGo,
+    Brave,
+    Tavily,
+    Serper,
+    Off,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_research_timeout_ms() -> u64 {
+    2500
+}
+
+fn default_auto_skill() -> String {
+    "auto".to_string()
+}
+
+fn default_auto_language() -> String {
+    "auto".to_string()
 }
 
 fn default_harness_timeout_secs() -> u64 {
@@ -82,7 +111,9 @@ pub struct ProviderRoute {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
+    #[serde(default = "default_auto_language")]
     pub coding_language: String,
+    #[serde(default = "default_auto_skill")]
     pub active_skill: String,
     pub audio_source_mode: AudioSourceMode,
     pub stt_engine: SttEngineMode,
@@ -97,6 +128,22 @@ pub struct AppSettings {
     pub routes: Vec<ProviderRoute>,
     #[serde(default = "default_harness_timeout_secs")]
     pub harness_timeout_secs: u64,
+    #[serde(default = "default_true")]
+    pub web_search_enabled: bool,
+    #[serde(default)]
+    pub web_search_provider: WebSearchProvider,
+    #[serde(default = "default_true")]
+    pub github_research_enabled: bool,
+    #[serde(default)]
+    pub github_username: String,
+    #[serde(default = "default_research_timeout_ms")]
+    pub research_timeout_ms: u64,
+    #[serde(default)]
+    pub preferred_monitor_index: Option<usize>,
+    #[serde(default)]
+    pub auto_hide_on_idle_secs: u64,
+    #[serde(default)]
+    pub response_style_prompt: String,
     pub typer_wpm: u16,
     pub typer_trim_indent: bool,
     pub onboarding_completed: bool,
@@ -105,8 +152,8 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            coding_language: "cpp".to_string(),
-            active_skill: "dsa".to_string(),
+            coding_language: default_auto_language(),
+            active_skill: default_auto_skill(),
             audio_source_mode: AudioSourceMode::Dual,
             stt_engine: SttEngineMode::LocalWhisper,
             whisper_model: WhisperModelId::SmallQ5,
@@ -246,6 +293,14 @@ impl Default for AppSettings {
                 },
             ],
             harness_timeout_secs: default_harness_timeout_secs(),
+            web_search_enabled: true,
+            web_search_provider: WebSearchProvider::Auto,
+            github_research_enabled: true,
+            github_username: String::new(),
+            research_timeout_ms: default_research_timeout_ms(),
+            preferred_monitor_index: None,
+            auto_hide_on_idle_secs: 0,
+            response_style_prompt: String::new(),
             typer_wpm: 88,
             typer_trim_indent: true,
             onboarding_completed: false,
@@ -379,6 +434,9 @@ mod tests {
         }"#;
         let parsed: AppSettings = serde_json::from_str(legacy).expect("parse legacy settings");
         assert_eq!(parsed.harness_timeout_secs, 90);
+        assert!(parsed.web_search_enabled);
+        assert_eq!(parsed.web_search_provider, WebSearchProvider::Auto);
+        assert_eq!(parsed.research_timeout_ms, 2500);
         let normalized = normalize_loaded_settings(parsed);
         assert!(normalized.routes.len() >= 14);
     }

@@ -93,6 +93,66 @@ export interface ProviderRoute {
   enabled: boolean;
 }
 
+export interface SourceRef {
+  title: string;
+  url: string;
+  kind: 'web' | 'github' | 'portfolio' | string;
+}
+
+export type WebSearchProvider =
+  | 'auto'
+  | 'gemini_grounding'
+  | 'duck_duck_go'
+  | 'brave'
+  | 'tavily'
+  | 'serper'
+  | 'off';
+
+export interface PersonLinks {
+  githubUsername?: string | null;
+  githubRepos: string[];
+  portfolioUrl?: string | null;
+  allUrls: string[];
+}
+
+export interface PersonMdPayload {
+  path: string;
+  content: string;
+  parsedLinks: PersonLinks;
+  charCount: number;
+  estTokens: number;
+}
+
+export interface GitHubSyncResult {
+  repoCount: number;
+  person: PersonMdPayload;
+}
+
+export interface PersonaTurn {
+  role: 'user' | 'assistant';
+  text: string;
+}
+
+export interface PersonaBuilderResponse {
+  mode: 'ask' | 'synthesize' | 'quick_update' | string;
+  done: boolean;
+  message: string;
+  provider?: string | null;
+  model?: string | null;
+  person?: PersonMdPayload | null;
+}
+
+export interface MonitorInfo {
+  index: number;
+  name: string;
+  width: number;
+  height: number;
+  x: number;
+  y: number;
+  scaleFactor: number;
+  isPrimary: boolean;
+}
+
 export interface AnswerEntry {
   id: string;
   prompt: string;
@@ -101,6 +161,9 @@ export interface AnswerEntry {
   provider?: string;
   model?: string;
   latencyMs?: number;
+  researchMs?: number;
+  status?: string;
+  sources?: SourceRef[];
   ocrElapsedMs?: number;
   content: string;
   streaming: boolean;
@@ -139,12 +202,15 @@ export interface TranscriptLine {
 export interface StreamDelta {
   sessionId?: string;
   requestId: string;
-  kind: 'start' | 'chunk' | 'done' | 'error';
+  kind: 'start' | 'chunk' | 'done' | 'error' | 'status' | 'sources';
   provider?: string;
   model?: string;
   text?: string;
   error?: string;
   latencyMs?: number;
+  status?: string;
+  sources?: SourceRef[];
+  researchMs?: number;
 }
 
 export interface WhisperModelSpec {
@@ -228,6 +294,14 @@ export interface AppSettings {
   windowGapPx: number;
   routes: ProviderRoute[];
   harnessTimeoutSecs: number;
+  webSearchEnabled: boolean;
+  webSearchProvider: WebSearchProvider;
+  githubResearchEnabled: boolean;
+  githubUsername: string;
+  researchTimeoutMs: number;
+  preferredMonitorIndex?: number | null;
+  autoHideOnIdleSecs: number;
+  responseStylePrompt?: string;
   typerWpm: number;
   typerTrimIndent: boolean;
   onboardingCompleted: boolean;

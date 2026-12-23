@@ -16,10 +16,79 @@ struct CachedVersion {
 }
 
 const VERSION_RETRY_TTL: Duration = Duration::from_secs(30);
+const MODELS_CACHE_TTL: Duration = Duration::from_secs(600);
+
+type ModelsCacheMap = HashMap<LlmProviderId, (Instant, Vec<String>)>;
 
 fn version_cache() -> &'static Mutex<HashMap<PathBuf, CachedVersion>> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedVersion>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn models_cache() -> &'static Mutex<ModelsCacheMap> {
+    static CACHE: OnceLock<Mutex<ModelsCacheMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn models_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn provider_slug(provider: LlmProviderId) -> &'static str {
+    match provider {
+        LlmProviderId::Agy => "agy",
+        LlmProviderId::Opencode => "opencode",
+        LlmProviderId::GrokCli => "grok_cli",
+        LlmProviderId::ClaudeCli => "claude_cli",
+        LlmProviderId::CodexCli => "codex_cli",
+        LlmProviderId::GeminiCli => "gemini_cli",
+        LlmProviderId::CustomHarness => "custom_harness",
+        _ => "other",
+    }
+}
+
+/// Returns already-discovered harness model lists without spawning any subprocess.
+pub fn cached_harness_models() -> HashMap<String, Vec<String>> {
+    let mut out = HashMap::new();
+    if let Ok(guard) = models_cache().lock() {
+        for (provider, (ts, models)) in guard.iter() {
+            if ts.elapsed() < MODELS_CACHE_TTL && !models.is_empty() {
+                out.insert(provider_slug(*provider).to_string(), models.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Parses `agy models` / `opencode models` / `grok models` stdout across `\r` spinner frames.
+pub fn parse_models_output(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let final_frame = line.rsplit('\r').next().unwrap_or(line).trim();
+        if final_frame.is_empty()
+            || final_frame.starts_with("Available")
+            || final_frame.starts_with("Fetching")
+            || final_frame.starts_with("---")
+            || final_frame.starts_with("Model")
+            || final_frame.starts_with('⠀')
+        {
+            continue;
+        }
+        if let Some(id) = final_frame.split_whitespace().next()
+            && !id.is_empty()
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':'))
+            && !out.iter().any(|existing| existing == id)
+        {
+            out.push(id.to_string());
+        }
+        if out.len() >= 80 {
+            break;
+        }
+    }
+    out
 }
 
 fn detect_lock() -> &'static tokio::sync::Mutex<()> {
@@ -300,6 +369,23 @@ pub async fn probe_harness(
 }
 
 pub async fn list_harness_models(provider: LlmProviderId) -> Result<Vec<String>, String> {
+    if let Ok(guard) = models_cache().lock()
+        && let Some((ts, models)) = guard.get(&provider)
+        && ts.elapsed() < MODELS_CACHE_TTL
+        && !models.is_empty()
+    {
+        return Ok(models.clone());
+    }
+
+    let _lock = models_lock().lock().await;
+    if let Ok(guard) = models_cache().lock()
+        && let Some((ts, models)) = guard.get(&provider)
+        && ts.elapsed() < MODELS_CACHE_TTL
+        && !models.is_empty()
+    {
+        return Ok(models.clone());
+    }
+
     let bin = harness_binary_name(provider)
         .ok_or_else(|| format!("Model discovery is not supported for `{provider:?}`"))?;
     let resolved = resolve_harness_binary(bin)
@@ -320,9 +406,9 @@ pub async fn list_harness_models(provider: LlmProviderId) -> Result<Vec<String>,
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let output = tokio::time::timeout(Duration::from_secs(6), cmd.output())
+    let output = tokio::time::timeout(Duration::from_secs(10), cmd.output())
         .await
-        .map_err(|_| format!("`{bin} models` timed out after 6s"))?
+        .map_err(|_| format!("`{bin} models` timed out after 10s"))?
         .map_err(|e| format!("failed running `{bin} models`: {e}"))?;
 
     if !output.status.success() {
@@ -335,19 +421,12 @@ pub async fn list_harness_models(provider: LlmProviderId) -> Result<Vec<String>,
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let models = stdout
-        .lines()
-        .map(str::trim)
-        .filter(|l| {
-            !l.is_empty()
-                && !l.starts_with("Available")
-                && !l.starts_with("---")
-                && !l.starts_with("Model")
-        })
-        .filter_map(|line| line.split_whitespace().next())
-        .map(str::to_string)
-        .take(80)
-        .collect();
+    let models = parse_models_output(&stdout);
+    if !models.is_empty()
+        && let Ok(mut guard) = models_cache().lock()
+    {
+        guard.insert(provider, (Instant::now(), models.clone()));
+    }
     Ok(models)
 }
 
@@ -364,6 +443,15 @@ mod tests {
         assert_eq!(
             parse_version_output("grok 1.0.116 (abc) [stable]\nmore").as_deref(),
             Some("grok 1.0.116 (abc) [stable]")
+        );
+    }
+
+    #[test]
+    fn parse_models_output_handles_spinner_cr_frames() {
+        let raw = "\r⠋ Fetching available models...\rgemini-helium-high        Gemini Helium (High)\ngemini-4-hydrogen-low     Gemini Hydrogen (Low)\n";
+        assert_eq!(
+            parse_models_output(raw),
+            vec!["gemini-helium-high", "gemini-4-hydrogen-low"]
         );
     }
 }

@@ -114,13 +114,16 @@ describe('HudSelect', () => {
 });
 
 describe('CommandPill', () => {
-  it('renders core actions and triggers callbacks', () => {
+  it('removes web/help buttons and renders provider and model selectors', () => {
     const onSnap = vi.fn();
     const onSnip = vi.fn();
     const onToggleMic = vi.fn();
     const onCycleAudioMode = vi.fn();
+    const onSelectProvider = vi.fn();
+    const onSelectModel = vi.fn();
     const onOpenSettings = vi.fn();
     const onHideAll = vi.fn();
+    const onPopoverStateChange = vi.fn();
 
     render(
       <CommandPill
@@ -132,22 +135,39 @@ describe('CommandPill', () => {
         onSnip={onSnip}
         onToggleMic={onToggleMic}
         onCycleAudioMode={onCycleAudioMode}
-        onSelectSkill={vi.fn()}
-        onSelectLanguage={vi.fn()}
+        onSelectProvider={onSelectProvider}
+        onSelectModel={onSelectModel}
         onToggleAnswer={vi.fn()}
         onToggleClickThrough={vi.fn()}
         onOpenSettings={onOpenSettings}
         onHideAll={onHideAll}
-        onPopoverStateChange={vi.fn()}
+        onPopoverStateChange={onPopoverStateChange}
       />
     );
+
+    expect(screen.queryByRole('button', { name: /DSA/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /C\+\+/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Web/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Keyboard shortcuts' })).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: /Snap/i }));
     fireEvent.click(screen.getByTitle(/Select region snip/i));
     fireEvent.click(screen.getByTitle(/Toggle real-time speech listening/i));
     fireEvent.click(screen.getByRole('button', { name: 'DUAL' }));
-    fireEvent.click(screen.getByTitle(/Settings & API Keys/i));
-    fireEvent.click(screen.getByTitle(/Hide OpenCluely/i));
+
+    // Open Provider selector and switch to agy
+    fireEvent.click(screen.getByRole('button', { name: /^Gemini$/i }));
+    expect(onPopoverStateChange).toHaveBeenLastCalledWith(true);
+    fireEvent.click(screen.getByRole('option', { name: /Antigravity \(agy\)/i }));
+    expect(onSelectProvider).toHaveBeenCalledWith('agy');
+
+    // Open Model selector and choose gemini-2.5-pro
+    fireEvent.click(screen.getByRole('button', { name: /gemini-2\.5-flash/i }));
+    fireEvent.click(screen.getByRole('option', { name: /gemini-2\.5-pro/i }));
+    expect(onSelectModel).toHaveBeenCalledWith('gemini-2.5-pro');
+
+    fireEvent.click(screen.getByTitle(/Settings, person\.md/i));
+    fireEvent.click(screen.getByTitle(/Hide \/ show everything/i));
 
     expect(onSnap).toHaveBeenCalledTimes(1);
     expect(onSnip).toHaveBeenCalledTimes(1);
@@ -159,15 +179,25 @@ describe('CommandPill', () => {
 });
 
 describe('AnswerDeck', () => {
-  it('shows Code Sidebar, inline Copy Error, and active Auto-Type Pause/End controls', async () => {
+  it('shows Code Sidebar, Sources chips, TTFB latency, inline Copy Error, and active Auto-Type Pause/End controls', async () => {
     const onPauseAutoType = vi.fn();
     const onStopAutoType = vi.fn();
+    const onOpenUrl = vi.fn();
     const entries: AnswerEntry[] = [
       {
         id: 'e1',
         prompt: 'Two sum problem',
         source: 'screen',
-        skillId: 'dsa',
+        skillId: 'auto',
+        latencyMs: 320,
+        researchMs: 410,
+        sources: [
+          {
+            title: 'basharkhan7776/OpenCluely',
+            url: 'https://github.com/basharkhan7776/OpenCluely',
+            kind: 'github',
+          },
+        ],
         content: 'Use a hash map.\n\n```python\ndef two_sum(nums, target):\n    return [0, 1]\n```',
         streaming: false,
         createdAt: 1,
@@ -176,7 +206,7 @@ describe('AnswerDeck', () => {
         id: 'e2',
         prompt: 'Follow up',
         source: 'chat',
-        skillId: 'dsa',
+        skillId: 'auto',
         content: '',
         streaming: false,
         error: 'All AI routes failed: timeout',
@@ -188,12 +218,13 @@ describe('AnswerDeck', () => {
       <AnswerDeck
         settings={clonePlain(defaultSettings)}
         entries={entries}
-        activeIndex={1}
+        activeIndex={0}
         liveTranscript={null}
         typerStatus={{ state: 'typing', typedChars: 5, totalChars: 20 }}
         onChangeIndex={vi.fn()}
         onSubmitFollowUp={vi.fn()}
         onSolveTranscript={vi.fn()}
+        onOpenUrl={onOpenUrl}
         onCopyText={vi.fn()}
         onAutoTypeText={vi.fn()}
         onPauseAutoType={onPauseAutoType}
@@ -206,8 +237,12 @@ describe('AnswerDeck', () => {
     );
 
     expect(screen.getByText(/two_sum/)).toBeInTheDocument();
-    expect(screen.getByText('All AI routes failed: timeout')).toBeInTheDocument();
+    expect(screen.getByText('TTFB 320ms')).toBeInTheDocument();
+    expect(screen.getByText('Research 410ms')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /basharkhan7776\/OpenCluely/i }));
+    expect(onOpenUrl).toHaveBeenCalledWith('https://github.com/basharkhan7776/OpenCluely');
 
+    expect(screen.getByText('All AI routes failed: timeout')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /Copy Error/i }));
     await waitFor(() => {
       expect(writeClipboard).toHaveBeenCalledWith(
@@ -223,9 +258,38 @@ describe('AnswerDeck', () => {
 });
 
 describe('SettingsDrawer', () => {
-  it('shows Local Harnesses, protocol selection, route priority reorder, API key save, Logs, and About tabs', () => {
+  it('shows Local Harnesses, Person & Context (guided AI interview + raw person.md), Stealth & Calls, AI Models, Logs, and About tabs', async () => {
     const onSave = vi.fn();
     const onSaveKey = vi.fn();
+    const onSavePersonMd = vi.fn();
+    const onMoveToMonitor = vi.fn();
+    const onPersonaBuilderTurn = vi
+      .fn()
+      .mockResolvedValueOnce({
+        mode: 'ask',
+        done: false,
+        message: 'What is your flagship project and how does it work?',
+        provider: 'agy',
+        person: null,
+      })
+      .mockResolvedValueOnce({
+        mode: 'synthesize',
+        done: true,
+        message: 'Updated person.md',
+        provider: 'agy',
+        person: {
+          path: '/home/user/.config/dev.opencluely.app/person.md',
+          content: '# About Me\n- Name: Bashar Khan\n- Project: OpenCluely\n',
+          parsedLinks: {
+            githubUsername: 'basharkhan7776',
+            githubRepos: ['basharkhan7776/OpenCluely'],
+            portfolioUrl: null,
+            allUrls: [],
+          },
+          charCount: 54,
+          estTokens: 14,
+        },
+      });
 
     render(
       <SettingsDrawer
@@ -236,12 +300,49 @@ describe('SettingsDrawer', () => {
         whisperModels={[]}
         downloadProgress={null}
         profile={{ resumeSummary: '', targetRole: '', jobDescription: '' }}
+        personMd={{
+          path: '/home/user/.config/dev.opencluely.app/person.md',
+          content: '# About Me\n- Name: Bashar Khan\n',
+          parsedLinks: {
+            githubUsername: 'basharkhan7776',
+            githubRepos: ['basharkhan7776/OpenCluely'],
+            portfolioUrl: null,
+            allUrls: [],
+          },
+          charCount: 30,
+          estTokens: 8,
+        }}
+        monitors={[
+          {
+            index: 0,
+            name: 'eDP-1',
+            width: 1920,
+            height: 1080,
+            x: 0,
+            y: 0,
+            scaleFactor: 1,
+            isPrimary: true,
+          },
+          {
+            index: 1,
+            name: 'HDMI-1',
+            width: 1920,
+            height: 1080,
+            x: 1920,
+            y: 0,
+            scaleFactor: 1,
+            isPrimary: false,
+          },
+        ]}
         logs={[
           { id: 1, timestampMs: 1700000000000, level: 'ERROR', source: 'router', message: 'Boom' },
           { id: 2, timestampMs: 1700000001000, level: 'INFO', source: 'app', message: 'Ready' },
         ]}
         onSave={onSave}
         onSaveKey={onSaveKey}
+        onSavePersonMd={onSavePersonMd}
+        onPersonaBuilderTurn={onPersonaBuilderTurn}
+        onMoveToMonitor={onMoveToMonitor}
         onDownloadWhisper={vi.fn()}
         onSaveProfile={vi.fn()}
         onClose={vi.fn()}
@@ -257,6 +358,54 @@ describe('SettingsDrawer', () => {
     const upButtons = screen.getAllByTitle('Higher priority');
     fireEvent.click(upButtons[1]);
     expect(onSave).toHaveBeenCalled();
+
+    // Person & Context tab (guided AI interview + collapsible raw person.md)
+    fireEvent.click(screen.getByRole('tab', { name: /Person & Context/i }));
+    expect(screen.queryByText('Preferred Coding Language')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Start Interview/i }));
+    await waitFor(() => {
+      expect(
+        screen.getByText('What is your flagship project and how does it work?')
+      ).toBeInTheDocument();
+    });
+    fireEvent.change(
+      screen.getByPlaceholderText(/Type your answer to the question above/i),
+      { target: { value: 'I built OpenCluely with Tauri and Rust.' } }
+    );
+    fireEvent.click(screen.getByRole('button', { name: /Build person\.md/i }));
+    await waitFor(() => {
+      expect(onPersonaBuilderTurn).toHaveBeenCalledWith(
+        'synthesize',
+        [{ role: 'assistant', text: 'What is your flagship project and how does it work?' }],
+        'I built OpenCluely with Tauri and Rust.'
+      );
+    });
+    fireEvent.click(screen.getByRole('button', { name: /View \/ Edit raw person\.md/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Save person\.md/i }));
+    expect(onSavePersonMd).toHaveBeenCalledWith(
+      '# About Me\n- Name: Bashar Khan\n- Project: OpenCluely\n'
+    );
+
+    // Answer Style / System Prompt preset switch
+    fireEvent.click(screen.getByRole('button', { name: 'Concise Bullets' }));
+    expect(onSave).toHaveBeenCalledWith(
+      expect.objectContaining({
+        responseStylePrompt: expect.stringContaining('bullet points'),
+      })
+    );
+
+    // Stealth & Calls tab (Whole UI Opacity presets + Linux privacy + Monitor 2 pinning)
+    fireEvent.click(screen.getByRole('tab', { name: /Stealth & Calls/i }));
+    expect(screen.getByText(/Whole UI Opacity/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '20%' }));
+    expect(onSave).toHaveBeenCalledWith(
+      expect.objectContaining({
+        stealth: expect.objectContaining({ opacity: 0.2 }),
+      })
+    );
+    expect(screen.getByText('Window/Tab Share Safe')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Monitor 2/i }));
+    expect(onMoveToMonitor).toHaveBeenCalledWith(1);
 
     // Switch to AI Models tab and save a key
     fireEvent.click(screen.getByRole('tab', { name: /AI Models/i }));

@@ -22,9 +22,11 @@ impl LinuxStealth {
         let summary = if config.click_through {
             "Linux overlay · Click-through active (Alt+A to restore)".to_string()
         } else if config.opaque_mode {
-            "Linux overlay · Solid view (visible on screen share)".to_string()
+            "Linux overlay · Visible on full-screen share (use Window/Tab share or Monitor 2)"
+                .to_string()
         } else {
-            "Linux overlay · Glass view (visible on screen share)".to_string()
+            "Linux overlay · Glass view · Visible on full-screen share (use Window/Tab share)"
+                .to_string()
         };
 
         Ok(StealthStatus {
@@ -42,7 +44,8 @@ impl StealthOverlay for LinuxStealth {
             capture_excluded: false,
             non_activating: true,
             layered_stripped: true,
-            summary: "Linux overlay active (OS capture hiding requires Windows)".to_string(),
+            summary: "Linux overlay · Use Window/Tab share or secondary monitor for call privacy"
+                .to_string(),
         }
     }
 

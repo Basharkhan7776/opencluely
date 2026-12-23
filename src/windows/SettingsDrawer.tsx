@@ -4,16 +4,24 @@ import {
   ArrowUp,
   BookOpen,
   Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
   Cpu,
   Download,
+  ExternalLink,
   Eye,
-  Keyboard,
+  FileText,
+  Globe,
+  MessageSquare,
   Mic,
+  Monitor,
   Pause,
   Play,
   Power,
   RefreshCw,
   RotateCcw,
+  Send,
   ShieldCheck,
   Sparkles,
   Star,
@@ -23,6 +31,7 @@ import {
 } from 'lucide-react';
 import { ErrorToastStack } from '@/components/ErrorToastStack';
 import { HudSelect } from '@/components/HudSelect';
+import { ShortcutTooltip } from '@/components/ShortcutTooltip';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardPanel } from '@/components/ui/card';
@@ -34,11 +43,13 @@ import { Switch } from '@/components/ui/switch';
 import { Tabs, TabsList, TabsPanel, TabsTab } from '@/components/ui/tabs';
 import { Textarea } from '@/components/ui/textarea';
 import {
-  BUILTIN_SKILLS,
-  CODING_LANGUAGES,
+  DEFAULT_RESPONSE_STYLE_PROMPT,
   GLOBAL_SHORTCUTS,
   HARNESS_PRESETS,
   PROVIDER_PRESETS,
+  RESPONSE_STYLE_PRESETS,
+  WEB_SEARCH_PROVIDERS,
+  shortcutFor,
 } from '@/lib/catalog';
 import { clonePlain } from '@/lib/clone';
 import { handleDragRegionMouseDown } from '@/lib/drag';
@@ -48,12 +59,18 @@ import type {
   AppSettings,
   CandidateProfile,
   GitHubRepoStats,
+  GitHubSyncResult,
   HarnessInfo,
   HarnessProtocol,
   LlmProviderId,
   LogEntry,
   ModelDownloadProgress,
+  MonitorInfo,
+  PersonaBuilderResponse,
+  PersonaTurn,
+  PersonMdPayload,
   StealthStatus,
+  WebSearchProvider,
   WhisperModelId,
   WhisperModelSpec,
 } from '@/lib/types';
@@ -66,6 +83,8 @@ interface SettingsDrawerProps {
   whisperModels: WhisperModelSpec[];
   downloadProgress: ModelDownloadProgress | null;
   profile: CandidateProfile;
+  personMd?: PersonMdPayload | null;
+  monitors?: MonitorInfo[];
   githubStats?: GitHubRepoStats | null;
   logs?: LogEntry[];
   fileDragActive?: boolean;
@@ -92,6 +111,15 @@ interface SettingsDrawerProps {
   onCopyText?: (text: string) => void;
   onOpenUrl?: (url: string) => void;
   onSaveProfile: (profile: CandidateProfile) => void;
+  onSavePersonMd?: (content: string) => Promise<PersonMdPayload | void> | void;
+  onOpenPersonMd?: () => Promise<void> | void;
+  onSyncGithub?: (username?: string) => Promise<GitHubSyncResult | void> | void;
+  onPersonaBuilderTurn?: (
+    mode: 'ask' | 'synthesize' | 'quick_update',
+    turns: PersonaTurn[],
+    rawInput?: string
+  ) => Promise<PersonaBuilderResponse>;
+  onMoveToMonitor?: (index: number) => Promise<void> | void;
   onResetDefaults?: () => void;
   onRestartOnboarding?: () => void;
   onClose: () => void;
@@ -141,6 +169,8 @@ export function SettingsDrawer({
   whisperModels,
   downloadProgress,
   profile,
+  personMd = null,
+  monitors = [],
   githubStats = null,
   logs = [],
   fileDragActive = false,
@@ -158,6 +188,11 @@ export function SettingsDrawer({
   onCopyText,
   onOpenUrl,
   onSaveProfile,
+  onSavePersonMd,
+  onOpenPersonMd,
+  onSyncGithub,
+  onPersonaBuilderTurn,
+  onMoveToMonitor,
   onResetDefaults,
   onRestartOnboarding,
   onClose,
@@ -170,9 +205,14 @@ export function SettingsDrawer({
     c.routes = ensureAllRoutes(c.routes);
     return c;
   });
-  const [profileDraft, setProfileDraft] = useState<CandidateProfile>(() =>
-    clonePlain(profile)
-  );
+  const [personDraft, setPersonDraft] = useState(personMd?.content ?? '');
+  const [syncingGithub, setSyncingGithub] = useState(false);
+  const [showRawPersonMd, setShowRawPersonMd] = useState(false);
+  const [personaTurns, setPersonaTurns] = useState<PersonaTurn[]>([]);
+  const [personaInput, setPersonaInput] = useState('');
+  const [personaBusy, setPersonaBusy] = useState<'ask' | 'quick_update' | 'synthesize' | null>(null);
+  const [personaReady, setPersonaReady] = useState(false);
+  const [personaLastEngine, setPersonaLastEngine] = useState<string | null>(null);
   const [keyInputs, setKeyInputs] = useState<Record<string, string>>({});
   const [testingId, setTestingId] = useState<string | null>(null);
   const [modelSuggestions, setModelSuggestions] = useState<Record<string, string[]>>({});
@@ -185,8 +225,61 @@ export function SettingsDrawer({
   }, [settings]);
 
   useEffect(() => {
-    setProfileDraft(clonePlain(profile));
-  }, [profile]);
+    if (personMd) {
+      setPersonDraft(personMd.content);
+    } else if (profile.resumeSummary || profile.targetRole) {
+      setPersonDraft(
+        `# About Me\n- Target Role: ${profile.targetRole}\n\n# Key Highlights\n${profile.resumeSummary}\n`
+      );
+    }
+  }, [personMd, profile.resumeSummary, profile.targetRole]);
+
+  const runPersonaAction = async (mode: 'ask' | 'quick_update' | 'synthesize') => {
+    if (!onPersonaBuilderTurn || personaBusy) return;
+    const trimmed = personaInput.trim();
+    if (mode === 'quick_update' && !trimmed) {
+      toastStore.error('persona', 'Tell the agent something about yourself first.', 'Input required');
+      return;
+    }
+
+    let nextTurns = personaTurns;
+    if (mode === 'ask' && trimmed) {
+      nextTurns = [...personaTurns, { role: 'user', text: trimmed }];
+      setPersonaTurns(nextTurns);
+      setPersonaInput('');
+    }
+
+    setPersonaBusy(mode);
+    try {
+      const res = await onPersonaBuilderTurn(
+        mode,
+        nextTurns,
+        mode === 'ask' ? undefined : trimmed || undefined
+      );
+      if (res.provider) setPersonaLastEngine(res.provider);
+      if (res.person) {
+        setPersonDraft(res.person.content);
+      }
+      if (mode === 'ask') {
+        setPersonaTurns((prev) => [...prev, { role: 'assistant', text: res.message }]);
+        setPersonaReady(res.done);
+      } else {
+        if (trimmed) setPersonaInput('');
+        setPersonaReady(false);
+        toastStore.success(
+          'person.md',
+          mode === 'quick_update'
+            ? 'Agent updated person.md from your note'
+            : 'Agent built and saved person.md',
+          res.provider ? `Generated via ${res.provider}` : undefined
+        );
+      }
+    } catch (err) {
+      toastStore.error('persona', err, 'Persona Builder failed');
+    } finally {
+      setPersonaBusy(null);
+    }
+  };
 
   const commit = (next: AppSettings) => {
     setDraft(next);
@@ -277,8 +370,8 @@ export function SettingsDrawer({
     { id: 'harnesses', label: 'Local Harnesses', icon: Terminal },
     { id: 'models', label: 'AI Models', icon: Cpu },
     { id: 'voice', label: 'Audio & Whisper', icon: Mic },
-    { id: 'skills', label: 'Skills & Profile', icon: Keyboard },
-    { id: 'stealth', label: 'Stealth & Keys', icon: ShieldCheck },
+    { id: 'skills', label: 'Person & Context', icon: FileText },
+    { id: 'stealth', label: 'Stealth & Calls', icon: ShieldCheck },
     { id: 'logs', label: 'Guide & Logs', icon: BookOpen },
     { id: 'about', label: 'About', icon: Sparkles },
   ];
@@ -352,15 +445,17 @@ export function SettingsDrawer({
               <Power className="size-3" />
               <span>Quit</span>
             </Button>
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              className="rounded-full text-[#71767b] hover:text-white"
-              onClick={onClose}
-              aria-label="Close settings"
-            >
-              <X className="size-4" />
-            </Button>
+            <ShortcutTooltip label="Close settings" keys={shortcutFor('esc')}>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                className="rounded-full text-[#71767b] hover:text-white"
+                onClick={onClose}
+                aria-label="Close settings"
+              >
+                <X className="size-4" />
+              </Button>
+            </ShortcutTooltip>
           </div>
         </div>
 
@@ -1044,30 +1139,384 @@ export function SettingsDrawer({
             <TabsPanel value="skills" className="space-y-5">
               <div className="space-y-1">
                 <h2 className="text-lg font-bold tracking-tight text-white">
-                  Skills &amp; Profile
+                  Personal Context Builder
                 </h2>
                 <p className="text-xs text-[#71767b]">
-                  Customize answer style, coding language, OCR fast-path, auto-typing, and resume context.
+                  Just share notes about yourself or let your active harness/LLM interview you. It asks focused follow-up questions and builds your <span className="font-mono text-[#e7e9ea]">person.md</span> automatically.
                 </p>
               </div>
 
               <Card className="border-[#2f3336] bg-[#16181c]/70">
+                <CardPanel className="space-y-4 p-6">
+                  <div className="flex items-start justify-between gap-3 flex-wrap">
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <MessageSquare className="size-4 text-[#1d9bf0]" />
+                        <span className="text-sm font-semibold text-white">
+                          Agent Persona Interview
+                        </span>
+                        <Badge variant="outline" size="sm" className="font-mono border-[#2f3336]">
+                          ~{Math.ceil(personDraft.length / 4)} tokens saved
+                        </Badge>
+                        {personaLastEngine && (
+                          <Badge variant="info" size="sm" className="font-mono">
+                            {personaLastEngine}
+                          </Badge>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-[#71767b]">
+                        Uses your top enabled local harness (<span className="font-mono">agy</span>, <span className="font-mono">opencode</span>, <span className="font-mono">grok</span>) or API model.
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {personaTurns.length > 0 && (
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          className="rounded-full text-[#71767b]"
+                          onClick={() => {
+                            setPersonaTurns([]);
+                            setPersonaReady(false);
+                          }}
+                        >
+                          Reset Chat
+                        </Button>
+                      )}
+                      {onOpenPersonMd && (
+                        <Button
+                          variant="outline"
+                          size="xs"
+                          className="rounded-full border-[#2f3336] bg-black"
+                          onClick={() => void onOpenPersonMd()}
+                        >
+                          <ExternalLink className="size-3" />
+                          <span>Open person.md</span>
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+
+                  {personaTurns.length > 0 ? (
+                    <div className="max-h-60 space-y-2.5 overflow-y-auto hud-scroll rounded-2xl border border-[#202327] bg-black/70 p-4">
+                      {personaTurns.map((turn, idx) => (
+                        <div
+                          key={`${turn.role}-${idx}`}
+                          className={cn(
+                            'flex',
+                            turn.role === 'user' ? 'justify-end' : 'justify-start'
+                          )}
+                        >
+                          <div
+                            className={cn(
+                              'max-w-[85%] rounded-2xl px-4 py-2.5 text-xs leading-relaxed whitespace-pre-wrap',
+                              turn.role === 'user'
+                                ? 'bg-[#1d9bf0]/20 border border-[#1d9bf0]/35 text-white'
+                                : 'bg-[#16181c] border border-[#2f3336] text-[#e7e9ea]'
+                            )}
+                          >
+                            {turn.text}
+                          </div>
+                        </div>
+                      ))}
+                      {personaReady && (
+                        <div className="flex items-center gap-2 rounded-xl border border-[#00ba7c]/35 bg-[#00ba7c]/10 px-3.5 py-2 text-[11px] text-[#00ba7c]">
+                          <Check className="size-3.5 shrink-0" />
+                          <span>Enough context gathered — click Build person.md to save!</span>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="rounded-2xl border border-dashed border-[#2f3336] bg-black/50 p-4 text-xs leading-relaxed text-[#71767b]">
+                      Paste your bio, resume highlights, portfolio link, or project descriptions below — or click <strong className="text-[#e7e9ea]">Start Interview</strong> and the agent will ask you short questions one by one.
+                    </div>
+                  )}
+
+                  <Textarea
+                    rows={3}
+                    value={personaInput}
+                    onChange={(e) => setPersonaInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+                        e.preventDefault();
+                        void runPersonaAction('ask');
+                      }
+                    }}
+                    placeholder={
+                      personaTurns.length === 0
+                        ? 'Tell the agent about yourself (role, stack, portfolio, GitHub, projects, wins, or target JD)...'
+                        : 'Type your answer to the question above (Ctrl+Enter to send)...'
+                    }
+                    className="bg-black border-[#2f3336] text-xs leading-relaxed"
+                  />
+
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        variant="default"
+                        size="sm"
+                        className="rounded-full px-4 font-semibold"
+                        loading={personaBusy === 'ask'}
+                        disabled={!onPersonaBuilderTurn || (personaBusy !== null && personaBusy !== 'ask')}
+                        onClick={() => void runPersonaAction('ask')}
+                      >
+                        <Send className="size-3.5" />
+                        <span>
+                          {personaTurns.length === 0
+                            ? personaInput.trim()
+                              ? 'Send & Ask Follow-Up'
+                              : 'Start Interview'
+                            : 'Reply & Next Question'}
+                        </span>
+                      </Button>
+
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="rounded-full border-[#2f3336] bg-black"
+                        loading={personaBusy === 'quick_update'}
+                        disabled={
+                          !onPersonaBuilderTurn ||
+                          !personaInput.trim() ||
+                          (personaBusy !== null && personaBusy !== 'quick_update')
+                        }
+                        onClick={() => void runPersonaAction('quick_update')}
+                      >
+                        <Sparkles className="size-3.5 text-[#1d9bf0]" />
+                        <span>Save Note to person.md</span>
+                      </Button>
+                    </div>
+
+                    <Button
+                      variant={personaReady ? 'default' : 'outline'}
+                      size="sm"
+                      className={cn(
+                        'rounded-full px-4 font-semibold',
+                        personaReady
+                          ? 'bg-[#00ba7c] text-black hover:bg-[#00a66e]'
+                          : 'border-[#1d9bf0]/40 bg-[#1d9bf0]/12 text-[#58b8f8]'
+                      )}
+                      loading={personaBusy === 'synthesize'}
+                      disabled={
+                        !onPersonaBuilderTurn ||
+                        (personaTurns.length === 0 && !personaInput.trim()) ||
+                        (personaBusy !== null && personaBusy !== 'synthesize')
+                      }
+                      onClick={() => void runPersonaAction('synthesize')}
+                    >
+                      <FileText className="size-3.5" />
+                      <span>Build person.md</span>
+                    </Button>
+                  </div>
+
+                  <div className="flex items-center gap-2 flex-wrap border-t border-[#2f3336] pt-4">
+                    <Input
+                      value={draft.githubUsername}
+                      onChange={(e) => {
+                        const next = clonePlain(draft);
+                        next.githubUsername = e.target.value;
+                        commit(next);
+                      }}
+                      placeholder="GitHub username (e.g. basharkhan7776)"
+                      className="max-w-xs font-mono text-xs bg-black border-[#2f3336]"
+                    />
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="rounded-full border-[#2f3336] bg-black"
+                      loading={syncingGithub}
+                      onClick={async () => {
+                        if (!onSyncGithub) return;
+                        setSyncingGithub(true);
+                        try {
+                          const res = await onSyncGithub(draft.githubUsername.trim() || undefined);
+                          if (res) {
+                            setPersonDraft(res.person.content);
+                            toastStore.success(
+                              'github:sync',
+                              `Synced ${res.repoCount} GitHub repos into person.md`
+                            );
+                          }
+                        } catch (err) {
+                          toastStore.error('github:sync', err, 'GitHub sync failed');
+                        } finally {
+                          setSyncingGithub(false);
+                        }
+                      }}
+                    >
+                      <RefreshCw className="size-3.5" />
+                      <span>Sync GitHub Repos</span>
+                    </Button>
+                  </div>
+
+                  <div className="border-t border-[#2f3336] pt-3">
+                    <button
+                      type="button"
+                      onClick={() => setShowRawPersonMd((v) => !v)}
+                      className="inline-flex items-center gap-1.5 text-xs font-medium text-[#71767b] hover:text-[#e7e9ea] transition-colors cursor-pointer"
+                    >
+                      {showRawPersonMd ? (
+                        <ChevronDown className="size-3.5" />
+                      ) : (
+                        <ChevronRight className="size-3.5" />
+                      )}
+                      <span>View / Edit raw person.md</span>
+                    </button>
+
+                    {showRawPersonMd && (
+                      <div className="mt-3 space-y-3">
+                        {personMd?.path && (
+                          <p className="font-mono text-[11px] text-[#71767b] break-all">
+                            {personMd.path}
+                          </p>
+                        )}
+                        <Textarea
+                          rows={8}
+                          value={personDraft}
+                          onChange={(e) => setPersonDraft(e.target.value)}
+                          placeholder="# About Me&#10;- Name:&#10;- Portfolio:&#10;- GitHub: https://github.com/username"
+                          className="font-mono text-xs bg-black border-[#2f3336] leading-relaxed"
+                        />
+                        <div className="flex justify-end">
+                          <Button
+                            variant="default"
+                            size="xs"
+                            className="rounded-full px-3.5 font-semibold"
+                            onClick={() => {
+                              if (onSavePersonMd) {
+                                void onSavePersonMd(personDraft);
+                              } else {
+                                onSaveProfile({
+                                  ...profile,
+                                  resumeSummary: personDraft,
+                                });
+                              }
+                              toastStore.success('person.md', 'Saved local person.md context');
+                            }}
+                          >
+                            Save person.md
+                          </Button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </CardPanel>
+              </Card>
+
+              <Card className="border-[#2f3336] bg-[#16181c]/70">
+                <CardPanel className="space-y-4 p-6">
+                  <div className="flex items-start justify-between gap-3 flex-wrap">
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                        <MessageSquare className="size-4 text-[#1d9bf0]" />
+                        <span>Answer Style / System Prompt</span>
+                      </div>
+                      <p className="text-xs text-[#71767b]">
+                        Customize how the agent formats answers (paragraphs, bullets, ultra-short, or your own instructions). Leave blank for the default paragraph-wise style.
+                      </p>
+                    </div>
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      className="rounded-full border-[#2f3336] bg-black"
+                      onClick={() => {
+                        const next = clonePlain(draft);
+                        next.responseStylePrompt = '';
+                        commit(next);
+                        toastStore.success('style', 'Reset answer style to default paragraphs');
+                      }}
+                    >
+                      Reset Default
+                    </Button>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {RESPONSE_STYLE_PRESETS.map((preset) => {
+                      const active =
+                        (draft.responseStylePrompt ?? '').trim() === ''
+                          ? preset.id === 'paragraphs'
+                          : (draft.responseStylePrompt ?? '').trim() === preset.prompt.trim();
+                      return (
+                        <Button
+                          key={preset.id}
+                          variant={active ? 'default' : 'outline'}
+                          size="xs"
+                          className="rounded-full border-[#2f3336]"
+                          onClick={() => {
+                            const next = clonePlain(draft);
+                            next.responseStylePrompt =
+                              preset.id === 'paragraphs' ? '' : preset.prompt;
+                            commit(next);
+                          }}
+                        >
+                          {preset.label}
+                        </Button>
+                      );
+                    })}
+                  </div>
+
+                  <Textarea
+                    rows={4}
+                    value={draft.responseStylePrompt ?? ''}
+                    onChange={(e) => {
+                      const next = clonePlain(draft);
+                      next.responseStylePrompt = e.target.value;
+                      commit(next);
+                    }}
+                    placeholder={DEFAULT_RESPONSE_STYLE_PROMPT}
+                    className="font-mono text-xs bg-black border-[#2f3336] leading-relaxed"
+                  />
+                </CardPanel>
+              </Card>
+
+              <Card className="border-[#2f3336] bg-[#16181c]/70">
                 <CardPanel className="space-y-5 p-6">
+                  <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                    <Globe className="size-4 text-[#1d9bf0]" />
+                    <span>Web Search &amp; GitHub Repo Inspector</span>
+                  </div>
+
                   <div className="flex items-center justify-between">
                     <div>
-                      <div className="text-sm font-medium text-white">Default Answer Style</div>
+                      <div className="text-sm font-medium text-white">
+                        Auto Web Search
+                      </div>
                       <div className="text-xs text-[#71767b]">
-                        Tailors how OpenCluely formats solutions
+                        Fetches fresh facts only when a prompt needs current info or URLs
+                      </div>
+                    </div>
+                    <Switch
+                      checked={draft.webSearchEnabled}
+                      onCheckedChange={(checked) => {
+                        const next = clonePlain(draft);
+                        next.webSearchEnabled = checked;
+                        commit(next);
+                      }}
+                    />
+                  </div>
+
+                  <Separator className="bg-[#2f3336]" />
+
+                  <div className="flex items-center justify-between gap-4">
+                    <div>
+                      <div className="text-sm font-medium text-white">Search Provider</div>
+                      <div className="text-xs text-[#71767b]">
+                        {
+                          WEB_SEARCH_PROVIDERS.find((p) => p.id === draft.webSearchProvider)
+                            ?.hint
+                        }
                       </div>
                     </div>
                     <HudSelect
                       compact={false}
                       align="right"
-                      value={draft.activeSkill}
-                      options={BUILTIN_SKILLS.map((s) => ({ id: s.id, label: s.name }))}
+                      value={draft.webSearchProvider}
+                      options={WEB_SEARCH_PROVIDERS.map((p) => ({
+                        id: p.id,
+                        label: p.label,
+                      }))}
                       onSelect={(id) => {
                         const next = clonePlain(draft);
-                        next.activeSkill = id;
+                        next.webSearchProvider = id as WebSearchProvider;
                         commit(next);
                       }}
                     />
@@ -1078,24 +1527,97 @@ export function SettingsDrawer({
                   <div className="flex items-center justify-between">
                     <div>
                       <div className="text-sm font-medium text-white">
-                        Preferred Coding Language
+                        GitHub Repo Deep-Inspection
                       </div>
-                      <div className="text-xs text-[#71767b]">14 languages supported</div>
+                      <div className="text-xs text-[#71767b]">
+                        Reads repo README, file tree, and matching source files with 15m cache
+                      </div>
                     </div>
-                    <HudSelect
-                      compact={false}
-                      align="right"
-                      value={draft.codingLanguage}
-                      options={CODING_LANGUAGES.map((l) => ({ id: l.id, label: l.label }))}
-                      onSelect={(id) => {
+                    <Switch
+                      checked={draft.githubResearchEnabled}
+                      onCheckedChange={(checked) => {
                         const next = clonePlain(draft);
-                        next.codingLanguage = id;
+                        next.githubResearchEnabled = checked;
                         commit(next);
                       }}
                     />
                   </div>
 
                   <Separator className="bg-[#2f3336]" />
+
+                  <div className="flex items-center justify-between gap-6">
+                    <div>
+                      <div className="text-sm font-medium text-white">
+                        Research Latency Budget ({draft.researchTimeoutMs}ms)
+                      </div>
+                      <div className="text-xs text-[#71767b]">
+                        Caps web/GitHub lookup time so answers stream fast
+                      </div>
+                    </div>
+                    <div className="w-44">
+                      <Slider
+                        value={[draft.researchTimeoutMs]}
+                        min={500}
+                        max={5000}
+                        step={250}
+                        onValueChange={(val) => {
+                          const ms = Array.isArray(val) ? val[0] : val;
+                          const next = clonePlain(draft);
+                          next.researchTimeoutMs = ms;
+                          commit(next);
+                        }}
+                      />
+                    </div>
+                  </div>
+
+                  <Separator className="bg-[#2f3336]" />
+
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    {[
+                      { id: 'brave_search', label: 'Brave Search Key' },
+                      { id: 'tavily', label: 'Tavily API Key' },
+                      { id: 'serper', label: 'Serper (Google) Key' },
+                      { id: 'github_token', label: 'GitHub PAT (Optional)' },
+                    ].map((item) => (
+                      <div key={item.id} className="space-y-1">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="text-[#71767b]">{item.label}</span>
+                          {apiKeysConfigured[item.id] && (
+                            <span className="font-mono text-[#00ba7c]">Saved</span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <Input
+                            type="password"
+                            value={keyInputs[item.id] ?? ''}
+                            onChange={(e) =>
+                              setKeyInputs((prev) => ({
+                                ...prev,
+                                [item.id]: e.target.value,
+                              }))
+                            }
+                            placeholder={
+                              apiKeysConfigured[item.id] ? '•••••• (replace)' : 'Optional key'
+                            }
+                            className="font-mono text-xs bg-black border-[#2f3336]"
+                          />
+                          <Button
+                            variant="outline"
+                            size="xs"
+                            className="rounded-full border-[#2f3336] bg-black"
+                            onClick={() => saveKeyInput(item.id, item.label)}
+                          >
+                            Save
+                          </Button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </CardPanel>
+              </Card>
+
+              <Card className="border-[#2f3336] bg-[#16181c]/70">
+                <CardPanel className="space-y-5 p-6">
 
                   <div className="flex items-center justify-between">
                     <div>
@@ -1165,45 +1687,9 @@ export function SettingsDrawer({
                   </div>
                 </CardPanel>
               </Card>
-
-              <Card className="border-[#2f3336] bg-[#16181c]/70">
-                <CardPanel className="space-y-4 p-6">
-                  <div className="text-sm font-semibold text-white">
-                    Your Resume &amp; Role Context (Optional)
-                  </div>
-                  <Input
-                    value={profileDraft.targetRole}
-                    onChange={(e) =>
-                      setProfileDraft((p) => ({ ...p, targetRole: e.target.value }))
-                    }
-                    placeholder="Target Role (e.g. Senior Systems Engineer)"
-                    className="bg-black border-[#2f3336]"
-                  />
-                  <Textarea
-                    rows={4}
-                    value={profileDraft.resumeSummary}
-                    onChange={(e) =>
-                      setProfileDraft((p) => ({ ...p, resumeSummary: e.target.value }))
-                    }
-                    placeholder="Paste key resume highlights / projects (stored locally)..."
-                    className="bg-black border-[#2f3336]"
-                  />
-                  <Button
-                    variant="default"
-                    size="sm"
-                    className="rounded-full px-5 font-semibold"
-                    onClick={() => {
-                      onSaveProfile(clonePlain(profileDraft));
-                      toastStore.success('profile', 'Saved local candidate profile');
-                    }}
-                  >
-                    Save Local Profile
-                  </Button>
-                </CardPanel>
-              </Card>
             </TabsPanel>
 
-            {/* Stealth & Keys Tab */}
+            {/* Stealth & Calls Tab */}
             <TabsPanel value="stealth" className="space-y-5">
               <div className="space-y-1">
                 <h2 className="text-lg font-bold tracking-tight text-white">
@@ -1296,32 +1782,163 @@ export function SettingsDrawer({
                     />
                   </div>
 
-                  {!draft.stealth.opaqueMode && (
-                    <>
-                      <Separator className="bg-[#2f3336]" />
-                      <div className="flex items-center justify-between gap-6">
+                  <Separator className="bg-[#2f3336]" />
+
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between gap-6">
+                      <div className="space-y-0.5">
                         <div className="flex items-center gap-2 text-sm font-medium text-white">
-                          <Eye className="size-4 text-[#71767b]" />
+                          <Eye className="size-4 text-[#1d9bf0]" />
                           <span>
-                            Window Opacity ({Math.round(draft.stealth.opacity * 100)}%)
+                            Whole UI Opacity ({Math.round(draft.stealth.opacity * 100)}%)
                           </span>
                         </div>
-                        <div className="w-44">
-                          <Slider
-                            value={[draft.stealth.opacity]}
-                            min={0.45}
-                            max={0.98}
-                            step={0.02}
-                            onValueChange={(val) => {
-                              const opacity = Array.isArray(val) ? val[0] : val;
-                              const next = clonePlain(draft);
-                              next.stealth.opacity = opacity;
-                              commit(next);
-                            }}
-                          />
+                        <div className="text-xs text-[#71767b]">
+                          Adjusts transparency across all windows, text, and cards (15%–100%)
                         </div>
                       </div>
-                    </>
+                      <div className="w-44">
+                        <Slider
+                          value={[Math.max(0.15, Math.min(1, draft.stealth.opacity))]}
+                          min={0.15}
+                          max={1}
+                          step={0.01}
+                          aria-label="Whole UI Opacity"
+                          onValueChange={(val) => {
+                            const opacity = Array.isArray(val) ? val[0] : val;
+                            const next = clonePlain(draft);
+                            next.stealth.opacity = Math.max(0.15, Math.min(1, opacity));
+                            commit(next);
+                          }}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      {[
+                        { label: '20%', value: 0.2 },
+                        { label: '40%', value: 0.4 },
+                        { label: '65%', value: 0.65 },
+                        { label: '100%', value: 1 },
+                      ].map((preset) => (
+                        <Button
+                          key={preset.label}
+                          variant={
+                            Math.abs(draft.stealth.opacity - preset.value) < 0.03
+                              ? 'default'
+                              : 'outline'
+                          }
+                          size="xs"
+                          className="rounded-full border-[#2f3336] font-mono"
+                          onClick={() => {
+                            const next = clonePlain(draft);
+                            next.stealth.opacity = preset.value;
+                            commit(next);
+                          }}
+                        >
+                          {preset.label}
+                        </Button>
+                      ))}
+                    </div>
+                  </div>
+                </CardPanel>
+              </Card>
+
+              <Card className="border-[#2f3336] bg-[#16181c]/70">
+                <CardPanel className="space-y-4 p-6">
+                  <div className="flex items-center justify-between gap-3 flex-wrap">
+                    <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                      <Monitor className="size-4 text-[#1d9bf0]" />
+                      <span>Video-Call Privacy &amp; Monitor Pinning</span>
+                    </div>
+                    <Badge
+                      variant={stealth.captureExcluded ? 'success' : 'warning'}
+                      size="sm"
+                      className="font-mono"
+                    >
+                      {stealth.captureExcluded
+                        ? 'OS Capture Hidden'
+                        : 'Window/Tab Share Safe'}
+                    </Badge>
+                  </div>
+
+                  <p className="text-xs leading-relaxed text-[#71767b]">
+                    On Linux (Wayland/PipeWire &amp; X11), apps cannot force Zoom, Meet, Teams, Discord, or OBS to exclude them from an <strong className="text-[#e7e9ea]">Entire Screen</strong> share. Share a <strong className="text-[#e7e9ea]">single browser tab or app window</strong>, or pin OpenCluely to a <strong className="text-[#e7e9ea]">secondary monitor</strong> to stay completely hidden during calls.
+                  </p>
+
+                  {monitors.length > 0 && onMoveToMonitor && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      {monitors.map((m) => (
+                        <Button
+                          key={m.index}
+                          variant={
+                            draft.preferredMonitorIndex === m.index ? 'default' : 'outline'
+                          }
+                          size="xs"
+                          className="rounded-full border-[#2f3336]"
+                          onClick={() => void onMoveToMonitor(m.index)}
+                        >
+                          <Monitor className="size-3" />
+                          <span>
+                            Monitor {m.index + 1} ({m.width}×{m.height}
+                            {m.isPrimary ? ' · Primary' : ''})
+                          </span>
+                        </Button>
+                      ))}
+                    </div>
+                  )}
+
+                  <Separator className="bg-[#2f3336]" />
+
+                  <div className="flex items-center justify-between gap-6">
+                    <div>
+                      <div className="text-sm font-medium text-white">
+                        Idle Auto-Hide (
+                        {draft.autoHideOnIdleSecs === 0
+                          ? 'Off'
+                          : `${draft.autoHideOnIdleSecs}s`}
+                        )
+                      </div>
+                      <div className="text-xs text-[#71767b]">
+                        Automatically hides the HUD when idle (Ctrl+Shift+V restores instantly)
+                      </div>
+                    </div>
+                    <div className="w-44">
+                      <Slider
+                        value={[draft.autoHideOnIdleSecs]}
+                        min={0}
+                        max={300}
+                        step={15}
+                        onValueChange={(val) => {
+                          const secs = Array.isArray(val) ? val[0] : val;
+                          const next = clonePlain(draft);
+                          next.autoHideOnIdleSecs = secs;
+                          commit(next);
+                        }}
+                      />
+                    </div>
+                  </div>
+
+                  {!stealth.captureExcluded && (
+                    <div className="flex items-center justify-between gap-3 rounded-xl border border-[#2f3336] bg-black px-4 py-3 text-[11px] text-[#b4b9bd]">
+                      <span className="truncate font-mono">
+                        Hyprland/Niri: match class &quot;opencluely&quot; -&gt; no_screen_share / workspace rule
+                      </span>
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        className="rounded-full border-[#2f3336] bg-[#16181c] shrink-0"
+                        onClick={() => {
+                          onCopyText?.(
+                            '# Hyprland example\nwindowrulev2 = pin,class:^(opencluely)$\n# Note: only Wayland compositors with screencast-exclusion rules can hide from full-screen shares.'
+                          );
+                          toastStore.success('privacy', 'Copied compositor rule snippet');
+                        }}
+                      >
+                        <Copy className="size-3" />
+                        <span>Copy Rule</span>
+                      </Button>
+                    </div>
                   )}
                 </CardPanel>
               </Card>

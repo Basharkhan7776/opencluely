@@ -1,3 +1,4 @@
+use crate::ai::research::SourceRef;
 use crate::config::settings::LlmProviderId;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -19,6 +20,7 @@ pub struct InferenceRequest {
     pub history: Vec<ChatMessage>,
     pub user_prompt: String,
     pub image_jpeg: Option<Vec<u8>>,
+    pub enable_google_search: bool,
 }
 
 pub fn endpoint_for_provider(
@@ -104,6 +106,37 @@ pub fn extract_anthropic_sse_delta(event_type: &str, raw_json: &str) -> Option<S
     }
 }
 
+pub fn extract_gemini_grounding_sources(raw_json: &str) -> Vec<SourceRef> {
+    let Ok(parsed) = serde_json::from_str::<Value>(raw_json) else {
+        return Vec::new();
+    };
+    let Some(chunks) = parsed
+        .pointer("/candidates/0/groundingMetadata/groundingChunks")
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for chunk in chunks.iter().take(6) {
+        if let Some(web) = chunk.get("web")
+            && let Some(uri) = web.get("uri").and_then(Value::as_str)
+            && !uri.trim().is_empty()
+        {
+            let title = web
+                .get("title")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Google Search");
+            out.push(SourceRef {
+                title: title.to_string(),
+                url: uri.to_string(),
+                kind: "web".to_string(),
+            });
+        }
+    }
+    out
+}
+
 pub async fn stream_provider_response<F>(
     client: &reqwest::Client,
     provider: LlmProviderId,
@@ -112,7 +145,7 @@ pub async fn stream_provider_response<F>(
     api_key: Option<&str>,
     req: &InferenceRequest,
     mut on_raw_chunk: F,
-) -> Result<(), String>
+) -> Result<Vec<SourceRef>, String>
 where
     F: FnMut(&str),
 {
@@ -144,11 +177,14 @@ where
             }
             contents.push(json!({ "role": "user", "parts": user_parts }));
 
-            let payload = json!({
+            let mut payload = json!({
                 "system_instruction": { "parts": [{ "text": req.system_prompt }] },
                 "contents": contents,
                 "generationConfig": { "temperature": 0.25 }
             });
+            if req.enable_google_search {
+                payload["tools"] = json!([{ "google_search": {} }]);
+            }
 
             client
                 .post(url)
@@ -263,12 +299,20 @@ where
         ));
     }
 
+    let mut grounding_sources: Vec<SourceRef> = Vec::new();
     let mut sse = response.bytes_stream().eventsource();
     while let Some(event_res) = sse.next().await {
         let event = event_res.map_err(|e| format!("SSE stream error: {e}"))?;
         let data = event.data.trim();
         if data.is_empty() || data == "[DONE]" {
             continue;
+        }
+        if provider == LlmProviderId::Gemini {
+            for src in extract_gemini_grounding_sources(data) {
+                if !grounding_sources.iter().any(|s| s.url == src.url) {
+                    grounding_sources.push(src);
+                }
+            }
         }
         let delta = match provider {
             LlmProviderId::Gemini => extract_gemini_sse_delta(data),
@@ -280,7 +324,7 @@ where
         }
     }
 
-    Ok(())
+    Ok(grounding_sources)
 }
 
 /// Validates a provider API key with a minimal metadata/ping request before running real prompts.
@@ -391,5 +435,10 @@ mod tests {
             extract_anthropic_sse_delta("content_block_delta", claude).as_deref(),
             Some("World")
         );
+
+        let grounded = r#"{"candidates":[{"groundingMetadata":{"groundingChunks":[{"web":{"uri":"https://tauri.app","title":"Tauri Docs"}}]}}]}"#;
+        let sources = extract_gemini_grounding_sources(grounded);
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].url, "https://tauri.app");
     }
 }

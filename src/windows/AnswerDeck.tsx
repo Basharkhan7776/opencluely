@@ -7,6 +7,8 @@ import {
   Code2,
   Copy,
   CornerDownLeft,
+  ExternalLink,
+  Globe,
   GripHorizontal,
   Keyboard,
   Mic,
@@ -23,10 +25,11 @@ import {
   X,
 } from 'lucide-react';
 import { ErrorToastStack } from '@/components/ErrorToastStack';
+import { ShortcutTooltip } from '@/components/ShortcutTooltip';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Spinner } from '@/components/ui/spinner';
-import { getProviderLabel, isHarnessProvider } from '@/lib/catalog';
+import { getProviderLabel, isHarnessProvider, shortcutFor } from '@/lib/catalog';
 import { handleDragRegionMouseDown } from '@/lib/drag';
 import { renderAssistantMarkdown } from '@/lib/markdown';
 import { stripReasoningTags } from '@/lib/sanitizer';
@@ -60,6 +63,7 @@ interface AnswerDeckProps {
   onCancelStreaming?: () => void;
   onToggleMic?: () => void;
   onOpenSettings?: () => void;
+  onOpenUrl?: (url: string) => void;
   onCopyText: (text: string) => void;
   onAutoTypeText: (text: string) => void;
   onPauseAutoType?: () => void;
@@ -89,6 +93,7 @@ export function AnswerDeck({
   onCancelStreaming,
   onToggleMic,
   onOpenSettings,
+  onOpenUrl,
   onCopyText,
   onAutoTypeText,
   onPauseAutoType,
@@ -207,7 +212,7 @@ export function AnswerDeck({
   const surfaceStyle = settings.stealth.opaqueMode
     ? undefined
     : {
-        background: `rgba(0, 0, 0, ${Math.max(0.45, Math.min(0.98, settings.stealth.opacity)).toFixed(2)})`,
+        background: 'rgba(0, 0, 0, 0.86)',
       };
 
   const handleBodyClick = (event: React.MouseEvent<HTMLDivElement>) => {
@@ -349,51 +354,57 @@ export function AnswerDeck({
 
           <div className="flex items-center gap-1.5 shrink-0">
             {anyStreaming && onCancelStreaming && (
-              <Button
-                variant="destructive-outline"
-                size="xs"
-                className="rounded-full"
-                onClick={onCancelStreaming}
-              >
-                <Square className="size-3" />
-                <span>Stop</span>
-              </Button>
+              <ShortcutTooltip label="Stop generating" keys={shortcutFor('esc')}>
+                <Button
+                  variant="destructive-outline"
+                  size="xs"
+                  className="rounded-full"
+                  onClick={onCancelStreaming}
+                >
+                  <Square className="size-3" />
+                  <span>Stop</span>
+                </Button>
+              </ShortcutTooltip>
             )}
 
             {allCodeSnippets.length > 0 && (
-              <Button
-                variant={showCodeSidebar ? 'secondary' : 'outline'}
-                size="xs"
-                className={cn(
-                  'rounded-full border-[#2f3336]',
-                  showCodeSidebar && 'bg-[#1d9bf0]/16 text-[#58b8f8] border-[#1d9bf0]/35'
-                )}
-                onClick={() => setShowCodeSidebar((v) => !v)}
-                title="Show/hide extracted code snippets sidebar"
-              >
-                {showCodeSidebar ? (
-                  <PanelRightClose className="size-3.5" />
-                ) : (
-                  <PanelRightOpen className="size-3.5" />
-                )}
-                <span>Code ({allCodeSnippets.length})</span>
-              </Button>
+              <ShortcutTooltip label="Toggle Code Sidebar">
+                <Button
+                  variant={showCodeSidebar ? 'secondary' : 'outline'}
+                  size="xs"
+                  className={cn(
+                    'rounded-full border-[#2f3336]',
+                    showCodeSidebar && 'bg-[#1d9bf0]/16 text-[#58b8f8] border-[#1d9bf0]/35'
+                  )}
+                  onClick={() => setShowCodeSidebar((v) => !v)}
+                  title="Show/hide extracted code snippets sidebar"
+                >
+                  {showCodeSidebar ? (
+                    <PanelRightClose className="size-3.5" />
+                  ) : (
+                    <PanelRightOpen className="size-3.5" />
+                  )}
+                  <span>Code ({allCodeSnippets.length})</span>
+                </Button>
+              </ShortcutTooltip>
             )}
 
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              className="rounded-full"
-              onClick={handleCopyLatest}
-              disabled={!latestRendered?.cleanedText}
-              title="Copy latest full answer"
-            >
-              {copiedLatest ? (
-                <Check className="size-3.5 text-[#00ba7c]" />
-              ) : (
-                <Clipboard className="size-3.5" />
-              )}
-            </Button>
+            <ShortcutTooltip label="Copy latest answer">
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                className="rounded-full"
+                onClick={handleCopyLatest}
+                disabled={!latestRendered?.cleanedText}
+                title="Copy latest full answer"
+              >
+                {copiedLatest ? (
+                  <Check className="size-3.5 text-[#00ba7c]" />
+                ) : (
+                  <Clipboard className="size-3.5" />
+                )}
+              </Button>
+            </ShortcutTooltip>
 
             {typerStatus.state === 'typing' || typerStatus.state === 'paused' ? (
               <div className="flex items-center gap-1 rounded-full border border-[#1d9bf0]/35 bg-[#1d9bf0]/12 px-2 py-0.5">
@@ -615,7 +626,9 @@ export function AnswerDeck({
                   ) : item.entry.streaming && !item.cleanedText ? (
                     <div className="inline-flex items-center gap-2.5 rounded-2xl border border-[#2f3336] bg-[#16181c] px-4 py-3 text-xs text-[#e7e9ea]">
                       <Spinner className="size-3.5 text-[#1d9bf0]" />
-                      <span>Analyzing context &amp; generating answer...</span>
+                      <span>
+                        {item.entry.status || 'Analyzing context & generating answer...'}
+                      </span>
                     </div>
                   ) : (
                     <>
@@ -624,6 +637,27 @@ export function AnswerDeck({
                           className="prose-hud"
                           dangerouslySetInnerHTML={{ __html: item.rendered.html }}
                         />
+                      )}
+
+                      {item.entry.sources && item.entry.sources.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                          <span className="inline-flex items-center gap-1 pr-1 font-mono text-[10px] uppercase tracking-wider text-[#71767b]">
+                            <Globe className="size-3" />
+                            Sources
+                          </span>
+                          {item.entry.sources.slice(0, 6).map((src) => (
+                            <button
+                              key={`${item.entry.id}-${src.url}`}
+                              type="button"
+                              onClick={() => onOpenUrl?.(src.url)}
+                              className="inline-flex max-w-[220px] items-center gap-1 rounded-full border border-[#2f3336] bg-[#16181c] px-2.5 py-0.5 font-mono text-[10px] text-[#58b8f8] hover:border-[#1d9bf0]/50 hover:bg-[#1d9bf0]/12 transition-colors cursor-pointer"
+                              title={src.url}
+                            >
+                              <span className="truncate">{src.title}</span>
+                              <ExternalLink className="size-2.5 shrink-0 opacity-75" />
+                            </button>
+                          ))}
+                        </div>
                       )}
 
                       {showCodeSidebar && item.rendered.codeBlocks.length > 0 && (
@@ -774,9 +808,21 @@ export function AnswerDeck({
           </div>
 
           <div className="flex items-center justify-between px-2 text-[11px] text-[#71767b]">
-            <span>
-              Mode: <span className="font-mono text-[#e7e9ea]">{settings.activeSkill}</span>
-            </span>
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="inline-flex items-center gap-1 rounded-full border border-[#2f3336] bg-[#16181c] px-2 py-0.5 font-mono text-[10px] text-[#e7e9ea]">
+                Auto
+              </span>
+              {latestEntry?.latencyMs !== undefined && (
+                <span className="font-mono text-[10px] text-[#00ba7c]">
+                  TTFB {latestEntry.latencyMs}ms
+                </span>
+              )}
+              {latestEntry?.researchMs !== undefined && latestEntry.researchMs > 0 && (
+                <span className="font-mono text-[10px] text-[#58b8f8]">
+                  Research {latestEntry.researchMs}ms
+                </span>
+              )}
+            </div>
             <span>Local-first · Private</span>
           </div>
         </div>

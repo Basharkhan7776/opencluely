@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Camera,
   Crop,
@@ -12,16 +12,21 @@ import {
   Shield,
 } from 'lucide-react';
 import { HudSelect } from '@/components/HudSelect';
-import { Badge } from '@/components/ui/badge';
 import {
-  BUILTIN_SKILLS,
-  CODING_LANGUAGES,
-  findSkill,
+  DEFAULT_MODELS_BY_PROVIDER,
+  HARNESS_PRESETS,
+  PROVIDER_PRESETS,
   getProviderLabel,
+  isHarnessProvider,
 } from '@/lib/catalog';
 import { handleDragRegionMouseDown } from '@/lib/drag';
 import { cn } from '@/lib/utils';
-import type { AppSettings, AudioSourceMode, StealthStatus } from '@/lib/types';
+import type {
+  AppSettings,
+  AudioSourceMode,
+  LlmProviderId,
+  StealthStatus,
+} from '@/lib/types';
 
 interface CommandPillProps {
   settings: AppSettings;
@@ -30,12 +35,15 @@ interface CommandPillProps {
   answerOpen: boolean;
   fileDragActive?: boolean;
   collapsePopoversTick?: number;
+  providerModels?: Record<string, string[]>;
+  modelsLoading?: boolean;
   onSnap: () => void;
   onSnip: () => void;
   onToggleMic: () => void;
   onCycleAudioMode: (mode: AudioSourceMode) => void;
-  onSelectSkill: (skillId: string) => void;
-  onSelectLanguage: (langId: string) => void;
+  onSelectProvider?: (provider: LlmProviderId) => void;
+  onSelectModel?: (model: string) => void;
+  onRequestProviderModels?: (provider: LlmProviderId) => void;
   onToggleAnswer: () => void;
   onToggleClickThrough: () => void;
   onOpenSettings: () => void;
@@ -50,28 +58,97 @@ export function CommandPill({
   answerOpen,
   fileDragActive = false,
   collapsePopoversTick = 0,
+  providerModels = {},
+  modelsLoading = false,
   onSnap,
   onSnip,
   onToggleMic,
   onCycleAudioMode,
-  onSelectSkill,
-  onSelectLanguage,
+  onSelectProvider,
+  onSelectModel,
+  onRequestProviderModels,
   onToggleAnswer,
   onToggleClickThrough,
   onOpenSettings,
   onHideAll,
   onPopoverStateChange,
 }: CommandPillProps) {
-  const [skillMenuOpen, setSkillMenuOpen] = useState(false);
-  const [langMenuOpen, setLangMenuOpen] = useState(false);
+  const [providerOpen, setProviderOpen] = useState(false);
+  const [modelOpen, setModelOpen] = useState(false);
   const [manualCollapseCount, setManualCollapseCount] = useState(0);
   const leaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastNotifiedRef = useRef(false);
 
   const effectiveCollapseSignal = collapsePopoversTick + manualCollapseCount;
-  const activeSkillMeta = findSkill(settings.activeSkill);
   const primaryRoute = settings.routes.find((r) => r.enabled) ?? settings.routes[0];
-  const engineLabel = primaryRoute ? getProviderLabel(primaryRoute.provider) : 'ai';
+  const activeProvider = (primaryRoute?.provider ?? 'gemini') as LlmProviderId;
+  const activeModel = primaryRoute?.model ?? '';
+
+  const providerOptions = useMemo(() => {
+    const seen = new Set<string>();
+    const opts: { id: string; label: string; shortLabel: string; description?: string }[] = [];
+    for (const h of HARNESS_PRESETS) {
+      if (seen.has(h.id)) continue;
+      seen.add(h.id);
+      opts.push({
+        id: h.id,
+        label: h.name,
+        shortLabel: h.shortName,
+        description: 'Local CLI / ACP harness',
+      });
+    }
+    for (const p of PROVIDER_PRESETS) {
+      if (seen.has(p.id)) continue;
+      seen.add(p.id);
+      opts.push({
+        id: p.id,
+        label: p.name,
+        shortLabel: getProviderLabel(p.id).replace('Google ', '').replace('Anthropic ', '').replace(' (Local)', ''),
+        description: p.requiresKey ? 'BYOK API' : 'Local endpoint',
+      });
+    }
+    return opts;
+  }, []);
+
+  const modelOptions = useMemo(() => {
+    const list: string[] = [];
+    const pushUnique = (val: string) => {
+      if (!list.includes(val)) list.push(val);
+    };
+    const isHarness = isHarnessProvider(activeProvider);
+    if (isHarness) {
+      pushUnique('');
+    }
+    if (activeModel.trim()) {
+      pushUnique(activeModel.trim());
+    }
+    for (const m of providerModels[activeProvider] ?? []) {
+      if (m.trim()) pushUnique(m.trim());
+    }
+    for (const m of DEFAULT_MODELS_BY_PROVIDER[activeProvider] ?? []) {
+      pushUnique(m);
+    }
+    const opts = list.map((m) => ({
+      id: m,
+      label: m === '' ? 'CLI default' : m,
+      shortLabel:
+        m === ''
+          ? modelsLoading
+            ? 'loading…'
+            : 'default'
+          : m.length > 16
+            ? `${m.slice(0, 15)}…`
+            : m,
+    }));
+    if (modelsLoading && isHarness && opts.length === 1) {
+      opts.push({
+        id: '__loading__',
+        label: 'Fetching models…',
+        shortLabel: 'loading…',
+      });
+    }
+    return opts;
+  }, [activeModel, activeProvider, modelsLoading, providerModels]);
 
   const notifyPopover = useCallback(
     (open: boolean) => {
@@ -93,36 +170,39 @@ export function CommandPill({
 
   const collapseAllMenus = () => {
     cancelLeave();
-    if (skillMenuOpen || langMenuOpen) {
+    if (providerOpen || modelOpen) {
       setManualCollapseCount((c) => c + 1);
-      setSkillMenuOpen(false);
-      setLangMenuOpen(false);
+      setProviderOpen(false);
+      setModelOpen(false);
       notifyPopover(false);
     }
   };
 
   const scheduleLeaveCollapse = () => {
-    if (!skillMenuOpen && !langMenuOpen) return;
+    if (!providerOpen && !modelOpen) return;
     cancelLeave();
-    leaveTimerRef.current = setTimeout(collapseAllMenus, 150);
+    leaveTimerRef.current = setTimeout(collapseAllMenus, 180);
   };
 
-  const handleSkillOpen = useCallback(
+  const handleProviderOpen = useCallback(
     (open: boolean) => {
       cancelLeave();
-      setSkillMenuOpen(open);
-      notifyPopover(open || langMenuOpen);
+      setProviderOpen(open);
+      notifyPopover(open || modelOpen);
     },
-    [langMenuOpen, notifyPopover]
+    [modelOpen, notifyPopover]
   );
 
-  const handleLangOpen = useCallback(
+  const handleModelOpen = useCallback(
     (open: boolean) => {
       cancelLeave();
-      setLangMenuOpen(open);
-      notifyPopover(open || skillMenuOpen);
+      if (open && isHarnessProvider(activeProvider)) {
+        onRequestProviderModels?.(activeProvider);
+      }
+      setModelOpen(open);
+      notifyPopover(open || providerOpen);
     },
-    [notifyPopover, skillMenuOpen]
+    [activeProvider, notifyPopover, onRequestProviderModels, providerOpen]
   );
 
   const nextAudioMode = () => {
@@ -134,7 +214,7 @@ export function CommandPill({
   const surfaceStyle = settings.stealth.opaqueMode
     ? undefined
     : {
-        background: `rgba(0, 0, 0, ${Math.max(0.45, Math.min(0.98, settings.stealth.opacity)).toFixed(2)})`,
+        background: 'rgba(0, 0, 0, 0.86)',
       };
 
   return (
@@ -149,15 +229,15 @@ export function CommandPill({
       <div
         onMouseDown={(e) => handleDragRegionMouseDown(e.nativeEvent)}
         className={cn(
-          'hud-surface flex h-[44px] w-full items-center justify-between gap-2 rounded-full px-3 text-[#e7e9ea] select-none cursor-grab active:cursor-grabbing transition-shadow',
+          'hud-surface flex h-[44px] w-full shrink-0 items-center justify-between gap-2 rounded-full px-3 text-[#e7e9ea] select-none cursor-grab active:cursor-grabbing transition-shadow',
           settings.stealth.opaqueMode && 'opaque-mode',
           fileDragActive && 'ring-2 ring-[#1d9bf0]'
         )}
         style={surfaceStyle}
       >
-        {/* Drag handle + status dot + active engine pill */}
+        {/* Drag handle + status dot */}
         <div
-          className="flex items-center gap-2 pl-1 pr-1 shrink-0"
+          className="flex items-center gap-1.5 pl-1 shrink-0"
           title={stealth.summary}
         >
           <GripVertical className="size-3.5 text-[#71767b] pointer-events-none" />
@@ -171,13 +251,6 @@ export function CommandPill({
                   : 'bg-[#1d9bf0] shadow-[0_0_8px_rgba(29,155,240,0.75)]'
             )}
           />
-          <Badge
-            variant="outline"
-            size="sm"
-            className="hidden sm:inline-flex rounded-full border-[#2f3336] bg-[#16181c] px-2 font-mono text-[10px] text-[#b4b9bd] pointer-events-none"
-          >
-            {engineLabel}
-          </Badge>
         </div>
 
         {/* Capture controls */}
@@ -243,7 +316,7 @@ export function CommandPill({
               nextAudioMode();
             }}
             className="rounded-full px-2 py-0.5 font-mono text-[10px] uppercase tracking-wider text-[#71767b] hover:bg-[#1d1f23] hover:text-[#e7e9ea] transition-colors cursor-pointer"
-            title="Audio channel mode: Dual / Loopback / Mic"
+            title="Audio channel mode: DUAL / SYS / MIC"
           >
             {settings.audioSourceMode === 'dual'
               ? 'DUAL'
@@ -255,35 +328,26 @@ export function CommandPill({
 
         <div className="h-4 w-px bg-[#2f3336] shrink-0" />
 
-        {/* Skill & Language Selectors */}
-        <div className="flex items-center gap-0.5">
+        {/* Provider & Model Selectors */}
+        <div className="flex items-center gap-0.5 min-w-0">
           <HudSelect
-            value={settings.activeSkill}
+            value={activeProvider}
             collapseSignal={effectiveCollapseSignal}
-            options={BUILTIN_SKILLS.map((s) => ({
-              id: s.id,
-              label: s.name,
-              shortLabel: s.shortLabel,
-              description: s.description,
-            }))}
-            onSelect={onSelectSkill}
-            onOpenChange={handleSkillOpen}
+            options={providerOptions}
+            onSelect={(id) => onSelectProvider?.(id as LlmProviderId)}
+            onOpenChange={handleProviderOpen}
           />
-
-          {activeSkillMeta.requiresCodeLanguage !== false && (
-            <HudSelect
-              value={settings.codingLanguage}
-              align="right"
-              collapseSignal={effectiveCollapseSignal}
-              options={CODING_LANGUAGES.map((l) => ({
-                id: l.id,
-                label: l.label,
-                shortLabel: l.shortLabel,
-              }))}
-              onSelect={onSelectLanguage}
-              onOpenChange={handleLangOpen}
-            />
-          )}
+          <HudSelect
+            value={activeModel}
+            align="right"
+            collapseSignal={effectiveCollapseSignal}
+            options={modelOptions}
+            onSelect={(model) => {
+              if (model === '__loading__') return;
+              onSelectModel?.(model);
+            }}
+            onOpenChange={handleModelOpen}
+          />
         </div>
 
         <div className="h-4 w-px bg-[#2f3336] shrink-0" />
@@ -314,7 +378,7 @@ export function CommandPill({
               onOpenSettings();
             }}
             className="rounded-full p-1.5 text-[#e7e9ea] hover:bg-[#1d1f23] transition-colors cursor-pointer"
-            title="Settings & API Keys (Ctrl+,)"
+            title="Settings, person.md & Harnesses (Ctrl+,)"
           >
             {stealth.captureExcluded ? (
               <Settings className="size-4" />
@@ -347,7 +411,7 @@ export function CommandPill({
               onHideAll();
             }}
             className="rounded-full p-1.5 text-[#71767b] hover:bg-[#1d1f23] hover:text-[#e7e9ea] transition-colors cursor-pointer"
-            title="Hide OpenCluely (Ctrl+Shift+V · Panic clear Ctrl+Alt+Q)"
+            title="Hide / show everything (Alt+H or Ctrl+Shift+V · Panic Ctrl+Alt+Q)"
           >
             <EyeOff className="size-4" />
           </button>

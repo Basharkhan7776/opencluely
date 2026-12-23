@@ -33,7 +33,72 @@ fn extract_content_blocks(blocks: &[Value]) -> Option<String> {
 
 /// Parses a single NDJSON line emitted by `agy -p --output-format stream-json`.
 pub fn parse_agy_ndjson_line(line: &str) -> ParsedEvent {
-    parse_claude_like_line(line)
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return ParsedEvent::Ignore;
+    }
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        return ParsedEvent::Ignore;
+    };
+
+    if let Some(event_name) = val.get("event").and_then(Value::as_str) {
+        return match event_name {
+            "step_update" => {
+                let step = val.get("step_update").unwrap_or(&val);
+                if step.get("step_type").and_then(Value::as_str) == Some("agent_response")
+                    && let Some(delta) = step.get("text_delta").and_then(Value::as_str)
+                    && !delta.is_empty()
+                {
+                    return ParsedEvent::Delta(delta.to_string());
+                }
+                if let Some(err) = step
+                    .pointer("/error/message")
+                    .or_else(|| step.get("error"))
+                    .and_then(Value::as_str)
+                    && !err.is_empty()
+                {
+                    return ParsedEvent::Error(err.to_string());
+                }
+                ParsedEvent::Ignore
+            }
+            "result" => {
+                let res = val.get("result").unwrap_or(&val);
+                let status = res
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_uppercase();
+                if matches!(status.as_str(), "ERROR" | "FAILED" | "CANCELLED") {
+                    let msg = res
+                        .get("error")
+                        .or_else(|| res.pointer("/error/message"))
+                        .or_else(|| res.get("message"))
+                        .or_else(|| res.get("response"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("agy returned an error result");
+                    return ParsedEvent::Error(msg.to_string());
+                }
+                if let Some(resp) = res.get("response").and_then(Value::as_str)
+                    && !resp.is_empty()
+                {
+                    return ParsedEvent::FinalFallback(resp.to_string());
+                }
+                ParsedEvent::Ignore
+            }
+            "error" => {
+                let msg = val
+                    .pointer("/error/message")
+                    .or_else(|| val.get("message"))
+                    .or_else(|| val.get("error"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("agy stream error");
+                ParsedEvent::Error(msg.to_string())
+            }
+            _ => ParsedEvent::Ignore,
+        };
+    }
+
+    parse_claude_like_line(trimmed)
 }
 
 /// Parses a single NDJSON line emitted by `claude -p --output-format stream-json` or `grok -p --output-format stream-json`.
@@ -295,7 +360,11 @@ fn build_cli_invocation(
                 "-p".to_string(),
                 combined_prompt,
                 "--output-format".to_string(),
-                "stream-json".to_string(),
+                if protocol == HarnessProtocol::PlainText {
+                    "text".to_string()
+                } else {
+                    "stream-json".to_string()
+                },
                 "--sandbox".to_string(),
                 "--disable-slash-commands".to_string(),
             ];
@@ -354,6 +423,7 @@ fn build_cli_invocation(
                     history: req.history.clone(),
                     user_prompt: req.user_prompt.clone(),
                     image_jpeg: None,
+                    enable_google_search: false,
                 },
                 image_path,
             );
@@ -402,6 +472,7 @@ fn build_cli_invocation(
                     history: req.history.clone(),
                     user_prompt: req.user_prompt.clone(),
                     image_jpeg: None,
+                    enable_google_search: false,
                 },
                 image_path,
             );
@@ -612,6 +683,31 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_agy_step_update_and_result_events() {
+        let delta = r#"{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"OK"}}"#;
+        assert_eq!(
+            parse_agy_ndjson_line(delta),
+            ParsedEvent::Delta("OK".to_string())
+        );
+
+        let result_ok = r#"{"event":"result","result":{"status":"SUCCESS","response":"OK\n"}}"#;
+        assert_eq!(
+            parse_agy_ndjson_line(result_ok),
+            ParsedEvent::FinalFallback("OK\n".to_string())
+        );
+
+        let result_err =
+            r#"{"event":"result","result":{"status":"ERROR","error":"Not logged in"}}"#;
+        assert_eq!(
+            parse_agy_ndjson_line(result_err),
+            ParsedEvent::Error("Not logged in".to_string())
+        );
+
+        let user_step = r#"{"event":"step_update","step_update":{"step_index":0,"state":"DONE","step_type":"user_input"}}"#;
+        assert_eq!(parse_agy_ndjson_line(user_step), ParsedEvent::Ignore);
+    }
 
     #[test]
     fn parses_claude_and_grok_stream_json_deltas_and_errors() {

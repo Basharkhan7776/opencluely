@@ -314,9 +314,9 @@ export function Onboarding({
                         A calmer, faster AI copilot for your desktop
                       </h1>
                       <p className="text-sm leading-relaxed text-[#71767b]">
-                        Connect your local CLI agents (<span className="text-[#e7e9ea] font-mono">agy</span>,{' '}
+                        General-purpose interview copilot — auto-detects coding, system design, SQL, MCQs, and behavioral questions. Connect local CLI agents (<span className="text-[#e7e9ea] font-mono">agy</span>,{' '}
                         <span className="text-[#e7e9ea] font-mono">opencode</span>,{' '}
-                        <span className="text-[#e7e9ea] font-mono">grok</span>, Claude, Codex) or bring your own API keys. Zero accounts, zero telemetry.
+                        <span className="text-[#e7e9ea] font-mono">grok</span>) or APIs, ground answers in <span className="text-[#e7e9ea] font-mono">person.md</span> + GitHub repos, and search the live web fast.
                       </p>
                     </CardPanel>
                   </Card>
@@ -592,6 +592,23 @@ export function Onboarding({
                   </div>
 
                   <Separator className="bg-[#202327]" />
+
+                  <div className="space-y-2 rounded-2xl border border-[#2f3336] bg-[#0a0a0a] p-5">
+                    <div className="text-xs font-semibold text-white">
+                      GitHub Username for `person.md` Repo Sync (Optional)
+                    </div>
+                    <Input
+                      value={draft.githubUsername}
+                      onChange={(e) =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          githubUsername: e.target.value,
+                        }))
+                      }
+                      placeholder="e.g. basharkhan7776 (sync repos anytime in Settings)"
+                      className="font-mono text-xs bg-black border-[#2f3336]"
+                    />
+                  </div>
 
                   <div className="grid grid-cols-2 gap-3 rounded-2xl border border-[#2f3336] bg-[#0a0a0a] p-5 text-xs">
                     <div className="flex items-center justify-between">

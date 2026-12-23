@@ -20,8 +20,11 @@ import type {
   GitHubRepoStats,
   HarnessInfo,
   HudWindowLabel,
+  LlmProviderId,
   LogEntry,
   ModelDownloadProgress,
+  MonitorInfo,
+  PersonMdPayload,
   StealthStatus,
   StreamDelta,
   TranscriptLine,
@@ -80,6 +83,11 @@ export function App() {
     targetRole: '',
     jobDescription: '',
   });
+  const [personMd, setPersonMd] = useState<PersonMdPayload | null>(null);
+  const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
+  const [pillModels, setPillModels] = useState<Record<string, string[]>>({});
+  const [loadingPillModelProvider, setLoadingPillModelProvider] = useState<string | null>(null);
+  const requestedModelsRef = useRef<Set<string>>(new Set());
   const [listening, setListening] = useState(false);
   const [answerOpen, setAnswerOpen] = useState(false);
   const [chatSessions, setChatSessions] = useState<ChatSession[]>([
@@ -164,14 +172,28 @@ export function App() {
           next.provider = delta.provider;
           next.model = delta.model;
           next.streaming = true;
+        } else if (delta.kind === 'status' && delta.status) {
+          next.status = delta.status;
+          next.streaming = true;
+        } else if (delta.kind === 'sources' && delta.sources) {
+          const existing = next.sources ?? [];
+          const merged = [...existing];
+          for (const src of delta.sources) {
+            if (!merged.some((m) => m.url === src.url)) merged.push(src);
+          }
+          next.sources = merged;
+          if (delta.researchMs !== undefined) next.researchMs = delta.researchMs;
         } else if (delta.kind === 'chunk' && delta.text) {
           next.content += delta.text;
+          next.status = undefined;
           next.latencyMs = delta.latencyMs ?? next.latencyMs;
         } else if (delta.kind === 'done') {
           next.streaming = false;
+          next.status = undefined;
           next.latencyMs = delta.latencyMs ?? next.latencyMs;
         } else if (delta.kind === 'error') {
           next.streaming = false;
+          next.status = undefined;
           next.error = delta.error ?? 'Unknown AI error';
         }
         return {
@@ -219,9 +241,25 @@ export function App() {
     [hud, reportError, surface]
   );
 
-  const handleToastEmptyChange = useCallback(
-    (isEmpty: boolean) => {
-      void hud.setToastWindowVisible(!isEmpty).catch(() => {});
+  const handleRequestPillModels = useCallback(
+    (provider: LlmProviderId) => {
+      if (requestedModelsRef.current.has(provider)) return;
+      if (!['agy', 'opencode', 'grok_cli'].includes(provider)) return;
+      requestedModelsRef.current.add(provider);
+      setLoadingPillModelProvider(provider);
+      void hud
+        .listHarnessModels(provider)
+        .then((list) => {
+          if (list.length > 0) {
+            setPillModels((prev) => ({ ...prev, [provider]: list }));
+          }
+        })
+        .catch(() => {
+          requestedModelsRef.current.delete(provider);
+        })
+        .finally(() => {
+          setLoadingPillModelProvider((cur) => (cur === provider ? null : cur));
+        });
     },
     [hud]
   );
@@ -237,6 +275,43 @@ export function App() {
       }
     },
     [hud, reportError]
+  );
+
+  const handleSelectPillProvider = useCallback(
+    (provider: LlmProviderId) => {
+      const next = clonePlain(settings);
+      const existingIdx = next.routes.findIndex((r) => r.provider === provider);
+      if (existingIdx !== -1) {
+        const [picked] = next.routes.splice(existingIdx, 1);
+        picked.enabled = true;
+        next.routes.unshift(picked);
+      } else {
+        next.routes.unshift({ provider, model: '', enabled: true });
+      }
+      void saveSettings(next);
+      handleRequestPillModels(provider);
+    },
+    [handleRequestPillModels, saveSettings, settings]
+  );
+
+  const handleSelectPillModel = useCallback(
+    (model: string) => {
+      const next = clonePlain(settings);
+      const primaryIdx = next.routes.findIndex((r) => r.enabled);
+      const targetIdx = primaryIdx === -1 ? 0 : primaryIdx;
+      if (next.routes[targetIdx]) {
+        next.routes[targetIdx].model = model;
+        void saveSettings(next);
+      }
+    },
+    [saveSettings, settings]
+  );
+
+  const handleToastEmptyChange = useCallback(
+    (isEmpty: boolean) => {
+      void hud.setToastWindowVisible(!isEmpty).catch(() => {});
+    },
+    [hud]
   );
 
   const handleCopy = useCallback(async (text: string) => {
@@ -282,6 +357,17 @@ export function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing) return;
       if (
+        e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.shiftKey &&
+        e.key.toLowerCase() === 'h'
+      ) {
+        e.preventDefault();
+        void hud.toggleVisibility().catch((err) => reportError('window', err));
+        return;
+      }
+      if (
         !globalSettingsHotkeyRegistered &&
         (e.ctrlKey || e.metaKey) &&
         !e.altKey &&
@@ -315,6 +401,33 @@ export function App() {
   }, [hud, settings.liveWatchEnabled, settings.liveWatchIntervalMs, surface]);
 
   useEffect(() => {
+    if (
+      surface !== 'pill' ||
+      !settings.autoHideOnIdleSecs ||
+      settings.autoHideOnIdleSecs <= 0 ||
+      listening ||
+      answerOpen
+    ) {
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout>;
+    const reset = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        void hud.toggleVisibility().catch(() => {});
+      }, settings.autoHideOnIdleSecs * 1000);
+    };
+    reset();
+    window.addEventListener('pointermove', reset, { passive: true });
+    window.addEventListener('keydown', reset);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener('pointermove', reset);
+      window.removeEventListener('keydown', reset);
+    };
+  }, [answerOpen, hud, listening, settings.autoHideOnIdleSecs, surface]);
+
+  useEffect(() => {
     let cancelled = false;
 
     void (async () => {
@@ -332,6 +445,31 @@ export function App() {
         const registered = await hud.isSettingsShortcutRegistered();
         if (cancelled) return;
         setGlobalSettingsHotkeyRegistered(registered);
+
+        void hud
+          .getCachedHarnessModels()
+          .then((cached) => {
+            if (!cancelled && Object.keys(cached).length > 0) {
+              setPillModels((prev) => ({ ...prev, ...cached }));
+            }
+          })
+          .catch(() => {});
+
+        if (surface === 'pill') {
+          const primary =
+            boot.settings.routes.find((r) => r.enabled) ?? boot.settings.routes[0];
+          if (primary && ['agy', 'opencode', 'grok_cli'].includes(primary.provider)) {
+            void hud
+              .listHarnessModels(primary.provider)
+              .then((list) => {
+                if (!cancelled && list.length > 0) {
+                  requestedModelsRef.current.add(primary.provider);
+                  setPillModels((prev) => ({ ...prev, [primary.provider]: list }));
+                }
+              })
+              .catch(() => {});
+          }
+        }
 
         if (surface === 'settings' || surface === 'onboarding') {
           void hud
@@ -358,6 +496,18 @@ export function App() {
             .getCandidateProfile()
             .then((loaded) => {
               if (!cancelled) setProfile(loaded);
+            })
+            .catch(() => {});
+          void hud
+            .getPersonMd()
+            .then((loaded) => {
+              if (!cancelled) setPersonMd(loaded);
+            })
+            .catch(() => {});
+          void hud
+            .listMonitors()
+            .then((list) => {
+              if (!cancelled) setMonitors(list);
             })
             .catch(() => {});
           void hud
@@ -488,6 +638,12 @@ export function App() {
           }));
         }
       }),
+      hud.onHarnessModelsUpdated(({ provider, models }) => {
+        if (models.length > 0) {
+          requestedModelsRef.current.add(provider);
+          setPillModels((prev) => ({ ...prev, [provider]: models }));
+        }
+      }),
       hud
         .onDragDrop((payload) => {
           if (payload.type === 'enter' || payload.type === 'over') {
@@ -548,6 +704,8 @@ export function App() {
         answerOpen={answerOpen}
         fileDragActive={fileDragActive}
         collapsePopoversTick={collapsePopoversTick}
+        providerModels={pillModels}
+        modelsLoading={loadingPillModelProvider === ((settings.routes.find((r) => r.enabled) ?? settings.routes[0])?.provider)}
         onSnap={() =>
           void hud
             .captureAndSolve(undefined, undefined, false)
@@ -562,12 +720,9 @@ export function App() {
         onCycleAudioMode={(mode) =>
           void saveSettings({ ...settings, audioSourceMode: mode })
         }
-        onSelectSkill={(activeSkill) =>
-          void saveSettings({ ...settings, activeSkill })
-        }
-        onSelectLanguage={(codingLanguage) =>
-          void saveSettings({ ...settings, codingLanguage })
-        }
+        onSelectProvider={handleSelectPillProvider}
+        onSelectModel={handleSelectPillModel}
+        onRequestProviderModels={handleRequestPillModels}
         onToggleAnswer={() => {
           const next = !answerOpen;
           setAnswerOpen(next);
@@ -641,11 +796,19 @@ export function App() {
             .toggleSettings(true)
             .catch((err) => reportError('window', err))
         }
+        onOpenUrl={(url) =>
+          void hud
+            .openExternalUrl(url)
+            .catch((err) => reportError('browser', err))
+        }
         onCopyText={(t) => void handleCopy(t)}
         onAutoTypeText={(code) =>
-          void hud
-            .autoTypeText(code)
-            .catch((err) => reportError('typer', err, 'Auto-type failed'))
+          void hud.autoTypeText(code).catch((err) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (!msg.includes('copied to clipboard')) {
+              reportError('typer', err, 'Auto-type failed');
+            }
+          })
         }
         onPauseAutoType={() => void hud.pauseAutoType().catch(() => {})}
         onResumeAutoType={() => void hud.resumeAutoType().catch(() => {})}
@@ -680,6 +843,8 @@ export function App() {
         whisperModels={whisperModels}
         downloadProgress={downloadProgress}
         profile={profile}
+        personMd={personMd}
+        monitors={monitors}
         githubStats={githubStats}
         logs={appLogs}
         fileDragActive={fileDragActive}
@@ -728,6 +893,42 @@ export function App() {
           void hud
             .saveCandidateProfile(nextProfile)
             .catch((err) => reportError('profile', err));
+        }}
+        onSavePersonMd={async (content) => {
+          try {
+            const saved = await hud.savePersonMd(content);
+            setPersonMd(saved);
+            return saved;
+          } catch (err) {
+            reportError('person.md', err, 'Failed saving person.md');
+          }
+        }}
+        onOpenPersonMd={async () => {
+          try {
+            await hud.openPersonMdFile();
+          } catch (err) {
+            reportError('person.md', err, 'Failed opening person.md');
+          }
+        }}
+        onSyncGithub={async (username) => {
+          const res = await hud.syncPersonFromGithub(username);
+          setPersonMd(res.person);
+          return res;
+        }}
+        onPersonaBuilderTurn={async (mode, turns, rawInput) => {
+          const res = await hud.personaBuilderTurn(mode, turns, rawInput);
+          if (res.person) {
+            setPersonMd(res.person);
+          }
+          return res;
+        }}
+        onMoveToMonitor={async (index) => {
+          try {
+            await hud.moveHudToMonitor(index);
+            toastStore.success('monitor', `Moved HUD to Monitor ${index + 1}`);
+          } catch (err) {
+            reportError('monitor', err, 'Failed moving HUD to monitor');
+          }
         }}
         onResetDefaults={() =>
           void hud
@@ -782,10 +983,19 @@ export function App() {
     );
   }
 
+  const uiOpacity =
+    surface === 'snipper'
+      ? 1
+      : Math.max(0.15, Math.min(1, settings.stealth.opacity ?? 0.96));
+
   return (
     <TooltipProvider>
       <ToastProvider position="bottom-right">
-        <AnchoredToastProvider>{content}</AnchoredToastProvider>
+        <AnchoredToastProvider>
+          <div className="h-full w-full" style={{ opacity: uiOpacity }}>
+            {content}
+          </div>
+        </AnchoredToastProvider>
       </ToastProvider>
     </TooltipProvider>
   );

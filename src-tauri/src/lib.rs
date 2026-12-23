@@ -10,7 +10,7 @@ pub mod window_coordinator;
 use ai::harness::{
     HarnessInfo, init_scratch_dir, is_harness_provider,
     registry::{
-        detect_local_harnesses as scan_local_harnesses,
+        cached_harness_models, detect_local_harnesses as scan_local_harnesses,
         list_harness_models as query_harness_models, probe_harness,
     },
 };
@@ -28,7 +28,12 @@ use platform::traits::{CaptureRect, StealthStatus};
 use platform::traits::{KeyTyper, TyperOptions};
 use serde::Serialize;
 use skills::loader::save_custom_skill;
-use skills::profile::{CandidateProfile, load_profile, save_profile};
+use skills::profile::{
+    CandidateProfile, PersonMdPayload, build_person_payload, build_persona_interviewer_prompt,
+    build_persona_synthesize_prompt, extract_markdown_document, load_person_md, load_profile,
+    merge_synced_github_section, parse_interviewer_reply, parse_person_links, person_md_path,
+    preserve_synced_github_block, save_person_md, save_profile,
+};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -42,7 +47,9 @@ use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, WindowEvent};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tracing::{error, info, warn};
 use tracing_subscriber::prelude::*;
-use window_coordinator::{HudVisibilitySnapshot, WindowCoordinator, stealth_hw_changed};
+use window_coordinator::{
+    HudVisibilitySnapshot, MonitorInfo, WindowCoordinator, stealth_hw_changed,
+};
 
 #[cfg(target_os = "linux")]
 use platform::linux::typer::LinuxKeyTyper as PlatformKeyTyper;
@@ -93,6 +100,10 @@ fn key_presence_map() -> HashMap<String, bool> {
         "custom",
         "deepgram",
         "azure_speech",
+        "brave_search",
+        "tavily",
+        "serper",
+        "github_token",
     ] {
         map.insert(
             provider.to_string(),
@@ -390,8 +401,22 @@ async fn detect_local_harnesses() -> Vec<HarnessInfo> {
 }
 
 #[tauri::command]
-async fn list_harness_models(provider: LlmProviderId) -> Result<Vec<String>, String> {
-    query_harness_models(provider).await
+fn get_cached_harness_models() -> HashMap<String, Vec<String>> {
+    cached_harness_models()
+}
+
+#[tauri::command]
+async fn list_harness_models(
+    app: AppHandle,
+    provider: LlmProviderId,
+) -> Result<Vec<String>, String> {
+    let models = query_harness_models(provider).await?;
+    let payload = serde_json::json!({
+        "provider": provider,
+        "models": &models,
+    });
+    let _ = app.emit("hud:harness-models-updated", payload);
+    Ok(models)
 }
 
 #[tauri::command]
@@ -738,6 +763,9 @@ fn emit_answer_error_delta(
         text: None,
         error: Some(err.to_string()),
         latency_ms: None,
+        status: None,
+        sources: None,
+        research_ms: None,
     };
     let _ = app.emit_to(
         "answer",
@@ -1261,6 +1289,304 @@ fn get_candidate_profile(state: State<AppState>) -> CandidateProfile {
 }
 
 #[tauri::command]
+fn get_person_md(app: AppHandle) -> Result<PersonMdPayload, String> {
+    let (path, content) = load_person_md(&app)?;
+    Ok(build_person_payload(&path, &content))
+}
+
+#[tauri::command]
+fn save_person_md_cmd(app: AppHandle, content: String) -> Result<PersonMdPayload, String> {
+    save_person_md(&app, &content)
+}
+
+#[tauri::command]
+fn open_person_md_file(app: AppHandle) -> Result<String, String> {
+    let (path, _) = load_person_md(&app)?;
+    let path_str = path.to_string_lossy().into_owned();
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", &path_str])
+            .spawn()
+            .map_err(|e| format!("failed opening person.md: {e}"))?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&path_str)
+            .spawn()
+            .map_err(|e| format!("failed opening person.md: {e}"))?;
+    }
+    Ok(path_str)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GitHubSyncResult {
+    repo_count: usize,
+    person: PersonMdPayload,
+}
+
+#[tauri::command]
+async fn sync_person_from_github(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    username: Option<String>,
+) -> Result<GitHubSyncResult, String> {
+    let (_, existing) = load_person_md(&app)?;
+    let links = parse_person_links(&existing);
+    let resolved_user = username
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(links.github_username)
+        .or_else(|| {
+            state
+                .settings
+                .lock()
+                .ok()
+                .map(|s| s.github_username.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .ok_or_else(|| {
+            "Add your GitHub profile URL to person.md or enter a username before syncing."
+                .to_string()
+        })?;
+
+    let (repo_count, generated_md) = ai::research::github::sync_github_profile_repos(
+        &state.pipeline.http_client,
+        &resolved_user,
+    )
+    .await?;
+    let merged = merge_synced_github_section(&existing, &generated_md);
+    let saved = save_person_md(&app, &merged)?;
+    if let Ok(mut guard) = state.settings.lock()
+        && guard.github_username.trim().is_empty()
+    {
+        guard.github_username = resolved_user;
+        let _ = save_settings(&app, &guard);
+    }
+    let _ = person_md_path(&app);
+    Ok(GitHubSyncResult {
+        repo_count,
+        person: saved,
+    })
+}
+
+#[derive(Debug, Clone, serde::Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PersonaTurn {
+    role: String,
+    text: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PersonaBuilderResponse {
+    mode: String,
+    done: bool,
+    message: String,
+    provider: Option<String>,
+    model: Option<String>,
+    person: Option<PersonMdPayload>,
+}
+
+#[tauri::command]
+async fn persona_builder_turn(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mode: String,
+    turns: Vec<PersonaTurn>,
+    raw_input: Option<String>,
+) -> Result<PersonaBuilderResponse, String> {
+    let settings = state
+        .settings
+        .lock()
+        .map_err(|_| "settings lock poisoned".to_string())?
+        .clone();
+    let (_, existing_md) = load_person_md(&app)?;
+    let extra_note = raw_input.unwrap_or_default();
+    let extra_trimmed = extra_note.trim();
+
+    let (system_prompt, history, user_prompt) = match mode.as_str() {
+        "ask" => {
+            let mut chat_hist: Vec<ai::providers::ChatMessage> = turns
+                .iter()
+                .filter(|t| !t.text.trim().is_empty())
+                .map(|t| ai::providers::ChatMessage {
+                    role: if t.role == "assistant" {
+                        "assistant".to_string()
+                    } else {
+                        "user".to_string()
+                    },
+                    text: t.text.trim().to_string(),
+                })
+                .collect();
+            let prompt = if !extra_trimmed.is_empty() {
+                extra_trimmed.to_string()
+            } else if chat_hist.last().is_some_and(|m| m.role == "user") {
+                chat_hist.pop().map(|m| m.text).unwrap_or_default()
+            } else {
+                "Start the onboarding interview now by asking the single highest-value question missing from my person.md."
+                    .to_string()
+            };
+            (
+                build_persona_interviewer_prompt(&existing_md),
+                chat_hist,
+                prompt,
+            )
+        }
+        "quick_update" => {
+            if extra_trimmed.is_empty() {
+                return Err(
+                    "Enter some knowledge, bio notes, project details, or links first.".to_string(),
+                );
+            }
+            let prompt = format!(
+                "Update my `person.md` by merging these new facts cleanly into the right sections:\n\n{extra_trimmed}"
+            );
+            (
+                build_persona_synthesize_prompt(&existing_md),
+                Vec::new(),
+                prompt,
+            )
+        }
+        "synthesize" => {
+            let mut transcript = String::new();
+            if !extra_trimmed.is_empty() {
+                transcript.push_str("## Additional Notes\n");
+                transcript.push_str(extra_trimmed);
+                transcript.push_str("\n\n");
+            }
+            if !turns.is_empty() {
+                transcript.push_str("## Interview Q&A\n");
+                for t in &turns {
+                    if t.text.trim().is_empty() {
+                        continue;
+                    }
+                    let label = if t.role == "assistant" {
+                        "Interviewer"
+                    } else {
+                        "Candidate"
+                    };
+                    transcript.push_str(&format!("{label}: {}\n\n", t.text.trim()));
+                }
+            }
+            if transcript.trim().is_empty() {
+                return Err(
+                    "Share at least one note or answer before building person.md.".to_string(),
+                );
+            }
+            (
+                build_persona_synthesize_prompt(&existing_md),
+                Vec::new(),
+                transcript.trim().to_string(),
+            )
+        }
+        other => return Err(format!("Unknown persona builder mode `{other}`")),
+    };
+
+    let req = ai::providers::InferenceRequest {
+        system_prompt,
+        history,
+        user_prompt,
+        image_jpeg: None,
+        enable_google_search: false,
+    };
+
+    let mut full = String::new();
+    let mut used_provider: Option<String> = None;
+    let mut used_model: Option<String> = None;
+    let req_id = format!("persona-{}", now_ms());
+
+    let res = ai::router::run_with_failover(
+        &state.pipeline.http_client,
+        &settings.routes,
+        settings.harness_timeout_secs,
+        &state.pipeline.cancel_flag,
+        &req_id,
+        &req,
+        |delta| {
+            if delta.provider.is_some() {
+                used_provider = delta.provider;
+            }
+            if delta.model.is_some() {
+                used_model = delta.model;
+            }
+            if delta.kind == "chunk"
+                && let Some(t) = delta.text
+            {
+                full.push_str(&t);
+            }
+        },
+    )
+    .await;
+
+    if let Err(err) = res {
+        emit_toast(
+            &app,
+            "error",
+            "persona",
+            "Persona Builder failed",
+            Some(&err),
+            Some("persona-builder"),
+            None,
+        );
+        return Err(err);
+    }
+
+    if mode == "ask" {
+        let (done, message) = parse_interviewer_reply(&full);
+        return Ok(PersonaBuilderResponse {
+            mode,
+            done,
+            message,
+            provider: used_provider,
+            model: used_model,
+            person: None,
+        });
+    }
+
+    let cleaned = extract_markdown_document(&full);
+    if cleaned.trim().len() < 12 {
+        return Err(
+            "Agent returned empty person.md content. Try again or add more detail.".to_string(),
+        );
+    }
+    let merged = preserve_synced_github_block(&existing_md, &cleaned);
+    let saved = save_person_md(&app, &merged)?;
+    Ok(PersonaBuilderResponse {
+        mode,
+        done: true,
+        message: "Updated person.md from your answers and notes.".to_string(),
+        provider: used_provider,
+        model: used_model,
+        person: Some(saved),
+    })
+}
+
+#[tauri::command]
+fn list_monitors(app: AppHandle, state: State<AppState>) -> Vec<MonitorInfo> {
+    state.coordinator.list_monitors(&app)
+}
+
+#[tauri::command]
+fn move_hud_to_monitor(
+    app: AppHandle,
+    state: State<AppState>,
+    index: usize,
+) -> Result<MonitorInfo, String> {
+    let info = state.coordinator.move_all_to_monitor(&app, index)?;
+    if let Ok(mut guard) = state.settings.lock() {
+        guard.preferred_monitor_index = Some(index);
+        let _ = save_settings(&app, &guard);
+        let _ = app.emit("hud:settings-updated", &*guard);
+    }
+    Ok(info)
+}
+
+#[tauri::command]
 fn save_candidate_profile(
     app: AppHandle,
     state: State<AppState>,
@@ -1451,6 +1777,7 @@ fn quit_app(app: AppHandle, state: State<AppState>) {
 fn register_global_shortcuts(app: &AppHandle) {
     let gs = app.global_shortcut();
     let specs: &[(&str, &str)] = &[
+        ("Alt+H", "visibility"),
         ("CommandOrControl+Shift+V", "visibility"),
         ("CommandOrControl+Alt+Q", "panic"),
         ("Alt+A", "click_through"),
@@ -1550,8 +1877,25 @@ pub fn run() {
         .init();
 
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|_app, _args, _cwd| {
-            info!("second instance suppressed cleanly without stealing focus");
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            let state = app.state::<AppState>();
+            let stealth = state
+                .settings
+                .lock()
+                .map(|s| s.stealth.clone())
+                .unwrap_or_default();
+            let wants_toggle = args.iter().any(|a| a == "--toggle");
+            let wants_show = args.iter().any(|a| a == "--show");
+            let is_hidden = !state.coordinator.snapshot().hud_visible;
+            if wants_toggle || (wants_show && is_hidden) || is_hidden {
+                let _ = state.coordinator.toggle_all_visibility(app, &stealth);
+                info!(
+                    toggle = wants_toggle,
+                    "HUD visibility toggled via CLI/single-instance"
+                );
+            } else {
+                info!("second instance suppressed cleanly without stealing focus");
+            }
         }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -1639,6 +1983,7 @@ pub fn run() {
             begin_window_drag,
             complete_onboarding,
             detect_local_harnesses,
+            get_cached_harness_models,
             list_harness_models,
             cancel_active_inference,
             push_toast,
@@ -1665,6 +2010,13 @@ pub fn run() {
             open_external_url,
             get_candidate_profile,
             save_candidate_profile,
+            get_person_md,
+            save_person_md_cmd,
+            open_person_md_file,
+            sync_person_from_github,
+            persona_builder_turn,
+            list_monitors,
+            move_hud_to_monitor,
             save_skill_prompt,
             auto_type_text,
             pause_auto_type,

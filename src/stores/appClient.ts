@@ -9,6 +9,7 @@ import type {
   ChatSession,
   ChatStorePayload,
   GitHubRepoStats,
+  GitHubSyncResult,
   HarnessInfo,
   HarnessProtocol,
   HudVisibilitySnapshot,
@@ -16,6 +17,10 @@ import type {
   LlmProviderId,
   LogEntry,
   ModelDownloadProgress,
+  MonitorInfo,
+  PersonaBuilderResponse,
+  PersonaTurn,
+  PersonMdPayload,
   StealthStatus,
   StreamDelta,
   ToastPayload,
@@ -36,8 +41,8 @@ export interface AppBootstrapPayload {
 }
 
 export const defaultSettings: AppSettings = {
-  codingLanguage: 'cpp',
-  activeSkill: 'dsa',
+  codingLanguage: 'auto',
+  activeSkill: 'auto',
   audioSourceMode: 'dual',
   sttEngine: 'local_whisper',
   whisperModel: 'small.q5_0',
@@ -56,6 +61,14 @@ export const defaultSettings: AppSettings = {
   },
   windowGapPx: 12,
   harnessTimeoutSecs: 90,
+  webSearchEnabled: true,
+  webSearchProvider: 'auto',
+  githubResearchEnabled: true,
+  githubUsername: '',
+  researchTimeoutMs: 2500,
+  preferredMonitorIndex: null,
+  autoHideOnIdleSecs: 0,
+  responseStylePrompt: '',
   routes: [
     { provider: 'agy', model: '', command: 'agy', harnessProtocol: 'stream_json', enabled: false },
     { provider: 'opencode', model: '', command: 'opencode', harnessProtocol: 'stream_json', enabled: false },
@@ -97,6 +110,9 @@ export function createHudClient() {
     },
     async detectLocalHarnesses(): Promise<HarnessInfo[]> {
       return invoke<HarnessInfo[]>('detect_local_harnesses');
+    },
+    async getCachedHarnessModels(): Promise<Record<string, string[]>> {
+      return invoke<Record<string, string[]>>('get_cached_harness_models');
     },
     async listHarnessModels(provider: LlmProviderId): Promise<string[]> {
       return invoke<string[]>('list_harness_models', { provider });
@@ -262,6 +278,37 @@ export function createHudClient() {
     async saveCandidateProfile(profile: CandidateProfile): Promise<void> {
       return invoke('save_candidate_profile', { profile });
     },
+    async getPersonMd(): Promise<PersonMdPayload> {
+      return invoke<PersonMdPayload>('get_person_md');
+    },
+    async savePersonMd(content: string): Promise<PersonMdPayload> {
+      return invoke<PersonMdPayload>('save_person_md_cmd', { content });
+    },
+    async openPersonMdFile(): Promise<string> {
+      return invoke<string>('open_person_md_file');
+    },
+    async syncPersonFromGithub(username?: string): Promise<GitHubSyncResult> {
+      return invoke<GitHubSyncResult>('sync_person_from_github', {
+        username: username ?? null,
+      });
+    },
+    async personaBuilderTurn(
+      mode: 'ask' | 'synthesize' | 'quick_update',
+      turns: PersonaTurn[],
+      rawInput?: string
+    ): Promise<PersonaBuilderResponse> {
+      return invoke<PersonaBuilderResponse>('persona_builder_turn', {
+        mode,
+        turns,
+        rawInput: rawInput ?? null,
+      });
+    },
+    async listMonitors(): Promise<MonitorInfo[]> {
+      return invoke<MonitorInfo[]>('list_monitors');
+    },
+    async moveHudToMonitor(index: number): Promise<MonitorInfo> {
+      return invoke<MonitorInfo>('move_hud_to_monitor', { index });
+    },
     async autoTypeText(text: string): Promise<void> {
       return invoke('auto_type_text', { text });
     },
@@ -333,6 +380,14 @@ export function createHudClient() {
     },
     onToast(cb: (payload: ToastPayload) => void) {
       return listen<ToastPayload>('hud:toast', (e) => cb(e.payload));
+    },
+    onHarnessModelsUpdated(
+      cb: (payload: { provider: LlmProviderId; models: string[] }) => void
+    ) {
+      return listen<{ provider: LlmProviderId; models: string[] }>(
+        'hud:harness-models-updated',
+        (e) => cb(e.payload)
+      );
     },
     onDragDrop(cb: (payload: DragDropEvent) => void) {
       return getCurrentWebview().onDragDropEvent((event) => cb(event.payload));

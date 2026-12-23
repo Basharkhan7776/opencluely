@@ -217,6 +217,21 @@ export function isHarnessProvider(id: LlmProviderId): boolean {
   return HARNESS_IDS.has(id);
 }
 
+export const DEFAULT_MODELS_BY_PROVIDER: Partial<Record<LlmProviderId, readonly string[]>> = {
+  gemini: ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'],
+  groq: ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant', 'qwen/qwen3-32b'],
+  openrouter: [
+    'openrouter/auto',
+    'google/gemini-2.5-flash',
+    'anthropic/claude-sonnet-4',
+    'openai/gpt-4.1-mini',
+  ],
+  openai: ['gpt-4.1-mini', 'gpt-4.1', 'o4-mini'],
+  anthropic: ['claude-sonnet-4-20250514', 'claude-3-5-haiku-20241022'],
+  ollama: ['qwen2.5-coder:7b', 'llama3.2:3b', 'deepseek-r1:7b'],
+  custom: ['llama-3.3-70b-instruct'],
+};
+
 export function getProviderLabel(id: string): string {
   const h = HARNESS_PRESETS.find((p) => p.id === id);
   if (h) return h.shortName;
@@ -225,22 +240,117 @@ export function getProviderLabel(id: string): string {
   return id;
 }
 
+export interface WebSearchProviderMeta {
+  id:
+    | 'auto'
+    | 'gemini_grounding'
+    | 'duck_duck_go'
+    | 'brave'
+    | 'tavily'
+    | 'serper'
+    | 'off';
+  label: string;
+  keyName?: string;
+  hint: string;
+}
+
+export const WEB_SEARCH_PROVIDERS: readonly WebSearchProviderMeta[] = [
+  {
+    id: 'auto',
+    label: 'Auto (Fastest Available)',
+    hint: 'Uses Gemini Google Search Grounding when Gemini is primary, then Brave/Tavily/Serper if keyed, else DuckDuckGo Instant Answer.',
+  },
+  {
+    id: 'gemini_grounding',
+    label: 'Google Search (Gemini Grounding)',
+    hint: 'Native Google Search in a single RTT using your existing Gemini API key.',
+  },
+  {
+    id: 'duck_duck_go',
+    label: 'DuckDuckGo (No Key)',
+    hint: 'Zero-key DuckDuckGo Instant Answer JSON API for quick factual lookups.',
+  },
+  {
+    id: 'brave',
+    label: 'Brave Search API',
+    keyName: 'brave_search',
+    hint: 'Fast structured web SERP results (requires Brave Search API key).',
+  },
+  {
+    id: 'tavily',
+    label: 'Tavily Search API',
+    keyName: 'tavily',
+    hint: 'AI-agent tuned search snippets (requires Tavily API key).',
+  },
+  {
+    id: 'serper',
+    label: 'Serper (Google SERP API)',
+    keyName: 'serper',
+    hint: 'Structured Google Search JSON results (requires Serper API key).',
+  },
+  {
+    id: 'off',
+    label: 'Off',
+    hint: 'Never perform automatic web searches.',
+  },
+];
+
+export interface ResponseStylePresetMeta {
+  id: string;
+  label: string;
+  prompt: string;
+}
+
+export const DEFAULT_RESPONSE_STYLE_PROMPT =
+  '- For non-coding questions (behavioral, project walkthroughs, system design, conceptual, research, and live-call answers), write in short, natural, speakable **paragraphs** (para-wise) that flow straight from point to point.\n- NEVER format answers with labeled bullet prefixes like `- Subtopic: ...`, `- Situation: ...`, `- Approach: ...`, or `**Topic:** ...`.\n- Weave concrete facts and numbers directly into clean sentences (or plain concise dashes without any `Label:` prefix when listing quick items, e.g. `- Shipped a Rust proxy handling 200+ concurrent streams`).';
+
+export const RESPONSE_STYLE_PRESETS: readonly ResponseStylePresetMeta[] = [
+  {
+    id: 'paragraphs',
+    label: 'Paragraphs (Default)',
+    prompt: DEFAULT_RESPONSE_STYLE_PROMPT,
+  },
+  {
+    id: 'bullets',
+    label: 'Concise Bullets',
+    prompt:
+      '- Answer non-coding questions with tight, high-signal bullet points (3-6 bullets max, one clear idea per line).\n- Lead immediately with the direct takeaway on the first line.',
+  },
+  {
+    id: 'ultra_short',
+    label: 'Ultra-Short (2-3 lines)',
+    prompt:
+      '- Keep every non-coding answer to 2-3 short, direct sentences you can read aloud immediately in a live call.\n- Skip intros, fluff, and filler transitions.',
+  },
+  {
+    id: 'star',
+    label: 'STAR Structured',
+    prompt:
+      '- For behavioral and project questions, structure answers clearly as Situation, Task, Action, and Result with concrete numbers grounded in `person.md`.',
+  },
+];
+
 export interface ShortcutMeta {
+  id: string;
   keys: string;
   action: string;
 }
 
 export const GLOBAL_SHORTCUTS: readonly ShortcutMeta[] = [
-  { keys: 'Ctrl+Shift+S', action: 'Snap full screen & solve' },
-  { keys: 'Ctrl+Shift+A', action: 'Snip screen area & solve' },
-  { keys: 'Ctrl+Shift+V', action: 'Hide / show OpenCluely' },
-  { keys: 'Alt+A', action: 'Click through overlay toggle' },
-  { keys: 'Alt+R', action: 'Start / stop voice listening' },
-  { keys: 'Ctrl+Shift+C', action: 'Open Answer & Chat box' },
-  { keys: 'Ctrl+,', action: 'Open / close Settings' },
-  { keys: 'Ctrl+Alt+Q', action: 'Hide everything & clear session' },
-  { keys: 'Esc', action: 'Stop auto-typing or cancel snip' },
+  { id: 'snap', keys: 'Ctrl+Shift+S', action: 'Snap full screen & solve' },
+  { id: 'snip', keys: 'Ctrl+Shift+A', action: 'Snip screen area & solve' },
+  { id: 'mic', keys: 'Alt+R', action: 'Start / stop voice listening' },
+  { id: 'answer', keys: 'Ctrl+Shift+C', action: 'Open Answer & Chat box' },
+  { id: 'settings', keys: 'Ctrl+,', action: 'Open / close Settings' },
+  { id: 'click_through', keys: 'Alt+A', action: 'Click through overlay toggle' },
+  { id: 'hide', keys: 'Alt+H / Ctrl+Shift+V', action: 'Hide / show everything' },
+  { id: 'panic', keys: 'Ctrl+Alt+Q', action: 'Panic hide & clear session' },
+  { id: 'esc', keys: 'Esc', action: 'Stop auto-typing, stream, or snip' },
 ];
+
+export function shortcutFor(id: string): string | undefined {
+  return GLOBAL_SHORTCUTS.find((s) => s.id === id)?.keys;
+}
 
 export function findSkill(skillId: string): SkillMeta {
   return BUILTIN_SKILLS.find((s) => s.id === skillId) ?? BUILTIN_SKILLS[0];

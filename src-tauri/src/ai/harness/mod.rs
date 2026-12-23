@@ -265,6 +265,7 @@ mod tests {
             }],
             user_prompt: "Solve Two Sum".to_string(),
             image_jpeg: None,
+            enable_google_search: false,
         };
         let prompt = compose_harness_prompt(&req, Some(Path::new("/tmp/snap.jpg")));
         assert!(prompt.contains("Be concise"));

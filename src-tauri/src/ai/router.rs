@@ -1,5 +1,6 @@
 use crate::ai::harness::{InferenceCancelFlag, is_harness_provider, run_harness_stream};
 use crate::ai::providers::{InferenceRequest, stream_provider_response};
+use crate::ai::research::SourceRef;
 use crate::ai::sanitizer::StreamSanitizer;
 use crate::config::secrets::{load_api_key, redact_sensitive_tokens};
 use crate::config::settings::{LlmProviderId, ProviderRoute};
@@ -16,6 +17,12 @@ pub struct StreamDelta {
     pub text: Option<String>,
     pub error: Option<String>,
     pub latency_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sources: Option<Vec<SourceRef>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub research_ms: Option<u64>,
 }
 
 fn provider_name(id: LlmProviderId) -> &'static str {
@@ -77,6 +84,9 @@ where
                 text: None,
                 error: Some(msg.clone()),
                 latency_ms: None,
+                status: None,
+                sources: None,
+                research_ms: None,
             });
             return Err(msg);
         }
@@ -119,9 +129,12 @@ where
             text: None,
             error: None,
             latency_ms: None,
+            status: None,
+            sources: None,
+            research_ms: None,
         });
 
-        let result = if is_harness {
+        let result: Result<Vec<SourceRef>, String> = if is_harness {
             run_harness_stream(&route, req, harness_timeout_secs, cancel, |raw| {
                 let clean = sanitizer.push(raw);
                 if !clean.is_empty() {
@@ -137,10 +150,14 @@ where
                         text: Some(clean),
                         error: None,
                         latency_ms: first_token_ms,
+                        status: None,
+                        sources: None,
+                        research_ms: None,
                     });
                 }
             })
             .await
+            .map(|()| Vec::new())
         } else {
             stream_provider_response(
                 client,
@@ -164,6 +181,9 @@ where
                             text: Some(clean),
                             error: None,
                             latency_ms: first_token_ms,
+                            status: None,
+                            sources: None,
+                            research_ms: None,
                         });
                     }
                 },
@@ -172,7 +192,7 @@ where
         };
 
         match result {
-            Ok(()) => {
+            Ok(grounding_sources) => {
                 let tail = sanitizer.flush();
                 if !tail.is_empty() {
                     emit(StreamDelta {
@@ -183,6 +203,23 @@ where
                         text: Some(tail),
                         error: None,
                         latency_ms: first_token_ms,
+                        status: None,
+                        sources: None,
+                        research_ms: None,
+                    });
+                }
+                if !grounding_sources.is_empty() {
+                    emit(StreamDelta {
+                        request_id: request_id.to_string(),
+                        kind: "sources",
+                        provider: Some(p_name.to_string()),
+                        model: Some(display_model.clone()),
+                        text: None,
+                        error: None,
+                        latency_ms: first_token_ms,
+                        status: None,
+                        sources: Some(grounding_sources),
+                        research_ms: None,
                     });
                 }
                 emit(StreamDelta {
@@ -195,6 +232,9 @@ where
                     latency_ms: Some(
                         first_token_ms.unwrap_or_else(|| started.elapsed().as_millis() as u64),
                     ),
+                    status: None,
+                    sources: None,
+                    research_ms: None,
                 });
                 return Ok(());
             }
@@ -209,6 +249,9 @@ where
                         text: None,
                         error: Some(safe_err.clone()),
                         latency_ms: first_token_ms,
+                        status: None,
+                        sources: None,
+                        research_ms: None,
                     });
                     return Err(safe_err);
                 }
@@ -226,6 +269,9 @@ where
         text: None,
         error: Some(combined.clone()),
         latency_ms: None,
+        status: None,
+        sources: None,
+        research_ms: None,
     });
     Err(combined)
 }
@@ -290,6 +336,7 @@ mod tests {
             history: Vec::new(),
             user_prompt: "hi".to_string(),
             image_jpeg: None,
+            enable_google_search: false,
         };
         let err = run_with_failover(&client, &routes, 5, &cancel, "req-1", &req, |_| {})
             .await
