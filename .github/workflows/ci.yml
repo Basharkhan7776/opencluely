@@ -8,7 +8,7 @@ on:
 
 jobs:
   frontend:
-    runs-on: windows-latest
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -18,26 +18,37 @@ jobs:
       - run: bun run build
 
   rust:
-    runs-on: windows-latest
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
-      - uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
-      - name: Install user-space libclang & Ninja
-        shell: pwsh
+      - name: Install Linux build dependencies
         run: |
-          pip install libclang ninja
-          $llvm = python -c "import clang, os; print(os.path.join(os.path.dirname(clang.__file__), 'native'))"
-          echo "LIBCLANG_PATH=$llvm" | Out-File -FilePath $env:GITHUB_ENV -Append
-          echo "CMAKE_GENERATOR=Ninja" | Out-File -FilePath $env:GITHUB_ENV -Append
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            xdg-utils \
+            cmake \
+            libclang-dev \
+            ninja-build \
+            pkg-config \
+            libx11-dev \
+            libxtst-dev
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-          shared-key: portable-avx2-v1
+          shared-key: linux-portable-avx2-v1
       - name: Check formatting
         working-directory: src-tauri
         run: cargo fmt --all --check
